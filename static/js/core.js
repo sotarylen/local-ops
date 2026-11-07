@@ -277,7 +277,8 @@ document.addEventListener('animationend', e => {
 
 /* ---------------- 全局状态 ---------------- */
 export const state = {
-  view: localStorage.getItem('console-view') === 'services' ? 'services' : 'launchpad',
+  view: ['services', 'packages'].includes(localStorage.getItem('console-view'))
+    ? localStorage.getItem('console-view') : 'launchpad',
   data: null,
   lastUpdate: null,
   restartingFrom: null,

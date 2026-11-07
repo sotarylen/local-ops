@@ -9,7 +9,9 @@ import { $, el, setText, setChildren, icon, escapeHtml,
 /* ---------------- DOM 引用 ---------------- */
 const appModalMask = $('#appModalMask'), appModal = $('#appModal'), appModalTitle = $('#appModalTitle');
 const fName = $('#fName'), fCmd = $('#fCmd'), fCwd = $('#fCwd'), fPort = $('#fPort');
+const fArgs = $('#fArgs');
 const kindRow = $('#kindRow'), portField = $('#portField'), fCmdLabel = $('#fCmdLabel');
+const argsField = $('#argsField');
 const btnPickScript = $('#btnPickScript'), btnPickCwd = $('#btnPickCwd');
 const btnDetectProject = $('#btnDetectProject');
 const detectPanel = $('#detectPanel'), detectSummary = $('#detectSummary');
@@ -44,6 +46,10 @@ function fallbackScriptCommand(path) {
   const quoted = shellQuotePath(path);
   const suffix = (String(path).match(/(\.[^./]+)$/) || [])[1]?.toLowerCase();
   if (suffix === '.py') return 'python3 -- ' + quoted;
+  if (suffix === '.mjs' || suffix === '.js' || suffix === '.cjs'
+    || suffix === '.jsx' || suffix === '.ts' || suffix === '.mts' || suffix === '.cts') {
+    return 'node -- ' + quoted;
+  }
   if (suffix === '.zsh') return '/bin/zsh -- ' + quoted;
   return '/bin/bash -- ' + quoted;
 }
@@ -88,6 +94,25 @@ export function confirmKill(svc) {
     showForce: true,
     onOk: async force => {
       await act(post('/api/kill', { pid: svc.pid, force }));
+    },
+  });
+}
+
+/* ---------------- 删除服务（停止并移除） ---------------- */
+export function confirmDelete(svc) {
+  const hasKey = typeof svc.key === 'string' && !!svc.key;
+  openConfirm({
+    title: '删除服务',
+    bodyHtml: '将结束进程 <b>' + escapeHtml(svc.name || '') + '</b>' +
+      (hasKey ? ' 并从列表移除（可在“已隐藏服务”中恢复）' : '') +
+      '<div class="confirm-detail mono">PID ' + escapeHtml(String(svc.pid)) +
+      (svc.port ? ' · 端口 :' + escapeHtml(String(svc.port)) : '') + '</div>',
+    okText: '删除',
+    showForce: false,   // 删除固定 SIGTERM，不暴露强制结束
+    onOk: async () => {
+      await act(post('/api/services/delete',
+        hasKey ? { pid: svc.pid, key: svc.key } : { pid: svc.pid }));
+      window.__poll();
     },
   });
 }
@@ -204,10 +229,13 @@ function modalLifecycleChanged() {
   if (!editingAppOriginal) return false;
   const currentPort = modalKind === 'task' ? null
     : readPortValue();
+  const currentArgs = modalKind === 'task' ? (fArgs.value.trim() || null)
+    : editingAppOriginal.args || null;
   return fCmd.value.trim() !== (editingAppOriginal.command || '') ||
     (fCwd.value.trim() || null) !== (editingAppOriginal.cwd || null) ||
     currentPort !== (editingAppOriginal.port == null ? null : editingAppOriginal.port) ||
-    modalKind !== (editingAppOriginal.kind || 'service');
+    modalKind !== (editingAppOriginal.kind || 'service') ||
+    currentArgs !== (editingAppOriginal.args || null);
 }
 
 function refreshEditSaveMode() {
@@ -243,6 +271,8 @@ function setModalKind(kind) {
   });
   portField.hidden = modalKind === 'task';
   fPort.disabled = modalKind === 'task';
+  argsField.hidden = modalKind !== 'task';
+  fArgs.disabled = modalKind !== 'task';
   setText(fCmdLabel, modalKind === 'task' ? '执行命令' : '启动命令');
   fName.placeholder = modalKind === 'task' ? '如：每日备份' : '如：本地博客';
   fCmd.placeholder = modalKind === 'task'
@@ -270,6 +300,7 @@ export function openAppModal(app, presetKind, focusAction = '') {
     command: app.command || '', cwd: app.cwd || null,
     port: app.port == null ? null : app.port,
     kind: app.kind || 'service', running: !!app.running,
+    args: app.args || null,
   } : null;
   resetDetection();
   clearPendingIcon();
@@ -279,7 +310,8 @@ export function openAppModal(app, presetKind, focusAction = '') {
   fCmd.value = (app && app.command) || '';
   fCwd.value = (app && app.cwd) || '';
   fPort.value = app && app.port != null ? app.port : '';
-  [fName, fCmd, fCwd, fPort].forEach(clearFieldError);
+  fArgs.value = (app && app.args) || '';
+  [fName, fCmd, fCwd, fPort, fArgs].forEach(clearFieldError);
   setModalKind(presetKind || (app && app.kind) || 'service');
   appearanceDetails.open = !!(app && (app.icon || app.glyph));
   syncGlyphGrid();
@@ -481,6 +513,7 @@ async function saveApp() {
     port,
     glyph: selectedGlyph || null,
     kind: modalKind,
+    args: modalKind === 'task' ? (fArgs.value.trim() || null) : null,
   };
   const wasCreating = !editingAppId;
   const attachRequest = wasCreating && pendingAttach && modalKind === 'service'
@@ -600,7 +633,7 @@ export function initAppModal({ onAddService, onAddTask }) {
   });
   btnDetectProject.addEventListener('click', detectProject);
   fCwd.addEventListener('input', () => resetDetection(true));
-  [fName, fCmd, fCwd, fPort].forEach(input =>
+  [fName, fCmd, fCwd, fPort, fArgs].forEach(input =>
     input.addEventListener('input', () => {
       clearFieldError(input);
       refreshEditSaveMode();
@@ -647,7 +680,7 @@ export function initAppModal({ onAddService, onAddTask }) {
   });
   fName.addEventListener('input', renderIconPreview);
   /* 非 textarea 字段回车直接保存 */
-  [fName, fCwd, fPort].forEach(inp =>
+  [fName, fCwd, fPort, fArgs].forEach(inp =>
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') saveApp(); }));
 }
 
@@ -661,8 +694,14 @@ let logController = null;
 let logIsConsole = false;
 
 function logEndpoint(appId) {
-  return logIsConsole ? '/api/console/log?tail=300'
-    : '/api/apps/' + appId + '/logs?tail=300';
+  if (logIsConsole) return '/api/console/log?tail=300';
+  /* 包管理任务等非应用日志：由对应模块注册端点钩子。 */
+  const hook = window.__logEndpointHook;
+  if (typeof hook === 'function') {
+    const custom = hook(appId);
+    if (custom) return custom;
+  }
+  return '/api/apps/' + appId + '/logs?tail=300';
 }
 
 export function openLogs(app) {
@@ -671,7 +710,7 @@ export function openLogs(app) {
 export function openConsoleLog() {
   openLogDrawer('console', '总控台 · 日志');
 }
-function openLogDrawer(appId, title) {
+export function openLogDrawer(appId, title) {
   closeLogs();
   logAppId = appId;
   logIsConsole = appId === 'console';

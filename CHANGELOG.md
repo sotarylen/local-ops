@@ -11,6 +11,8 @@
 ### Added
 
 - 项目启动识别增加 Poetry 支持；检测到 `poetry.lock` 时，Python Web 项目候选命令使用 `poetry run`。
+- 新增**包管理**视图：监控本机 Homebrew（formula/cask）与 npm 全局包，可更新项高亮并一键升级，升级作为批处理任务后台运行（实时日志、可中止）；支持「重新扫描」「更新 Homebrew 索引」与全部升级。`GET /api/packages`（90 秒缓存）、`POST /api/packages/upgrade`、`POST /api/packages/update-index`、`GET/POST /api/packages/jobs[...]`；Homebrew 任务运行期间自动暂停包扫描，避免 brew 并发锁冲突。
+- 新增随项目分发的批处理脚本 `tools/webp-batch.sh`：把目录内的 jpg/jpeg/png/bmp/tif/tiff 批量转换为 WebP，可设置待处理目录（`--dir`）、输出目录（`--out`）、转换引擎（`--engine cwebp|magick|auto`）、质量（`--quality`）、最大宽度（`--max-width`，只缩小不放大）与「转换成功后删除源文件」（`--delete-source`），并默认以最低调度优先级 nice 19 运行（`--nice`，可设 0-20；`--nice 0` 表示不调整），逐文件输出进度、结束输出成功/失败统计；非交互设计（总控台任务不分配 TTY），单个文件失败不中断整批，退出码 0/1/2/130 对齐批处理任务约定。
 - 顶栏新增 GitHub 仓库图标按钮，点击在新标签页打开项目源码仓库。
 - 增加用户/开发文档、备份恢复和升级卸载指南。
 - 布局升级为指挥台结构：左侧图标导航轨、启动台与服务监控双视图 KPI 概览卡（含 CPU/内存火花线）、右侧实时动态/实时告警与端口/资源 TOP 5 信息栏、小贴士、页头快捷操作，以及服务/任务分区筛选芯片；服务表格增加 PID、状态列与 CPU 迷你负载条。结构样式集中于 `base.css`。

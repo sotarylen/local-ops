@@ -14,6 +14,10 @@ import { renderServices, observePortDiscovery,
   suspendPortDiscovery } from './js/services.js';
 import { initWidgets, renderWidgets, openLogsCenter, closeLogsCenter,
   openSettingsCenter, closeSettingsCenter, resetFeedBaseline } from './js/widgets.js';
+import { initPackages, setPackagesActive, runningJobsCount,
+  runBrewDoctor, runBrewUpdateAll, runBrewCleanup,
+  runNpmDoctor, runNpmCacheClean, runNpmUpdateAll,
+  applyPackagesFilter } from './js/packages.js';
 import { buildGlyphGrid, initAppModal, initLogDrawer, openConfirm,
   openAppModal, closeAppModal, closeConfirm, openLogs, closeLogs,
   openConsoleLog } from './js/overlays.js';
@@ -28,6 +32,7 @@ const viewTitle = $('#viewTitle');
 const viewOverline = $('#viewOverline');
 const viewSub = $('#viewSub');
 const navCountLaunch = $('#navCountLaunch'), navCountSvc = $('#navCountSvc');
+const navCountPkg = $('#navCountPkg');
 const sideStats = $('#sideStats');
 const cmdkTrigger = $('#cmdkTrigger');
 const restartConsoleBtn = $('#restartConsoleBtn');
@@ -39,10 +44,12 @@ const stopConsoleIcon = $('#stopConsoleIcon');
 const stopConsoleLabel = $('#stopConsoleLabel');
 const viewLaunchpad = $('#view-launchpad');
 const viewServices = $('#view-services');
+const viewPackages = $('#view-packages');
 /* 只有 data-view 的导航轨按钮参与视图切换；data-action 按钮由 widgets 代理 */
 const railBtns = [...document.querySelectorAll('.rail-btn[data-view]')];
 const sideLaunch = $('#sideLaunch');
 const sideSvc = $('#sideSvc');
+const sidePkg = $('#sidePkg');
 
 let firstRender = true;          // 首屏渲染（stagger 入场）
 
@@ -53,7 +60,8 @@ function switchView(v) {
   localStorage.setItem('console-view', v);
   applyView();
   /* 强制重排以重播视图进入动画 */
-  const active = v === 'launchpad' ? viewLaunchpad : viewServices;
+  const active = v === 'launchpad' ? viewLaunchpad
+    : v === 'services' ? viewServices : viewPackages;
   active.classList.remove('active');
   void active.offsetWidth;
   active.classList.add('active');
@@ -74,16 +82,24 @@ function applyView() {
   });
   sideLaunch.hidden = v !== 'launchpad';
   sideSvc.hidden = v !== 'services';
+  sidePkg.hidden = v !== 'packages';
   viewLaunchpad.classList.toggle('active', v === 'launchpad');
   viewServices.classList.toggle('active', v === 'services');
+  viewPackages.classList.toggle('active', v === 'packages');
   viewLaunchpad.setAttribute('aria-hidden', String(v !== 'launchpad'));
   viewServices.setAttribute('aria-hidden', String(v !== 'services'));
-  setText(viewTitle, v === 'launchpad' ? '启动台' : '服务监控');
+  viewPackages.setAttribute('aria-hidden', String(v !== 'packages'));
+  setText(viewTitle, v === 'launchpad' ? '启动台'
+    : v === 'services' ? '服务监控' : '包管理');
   document.documentElement.dataset.view = v;
-  setText(viewOverline, v === 'launchpad' ? 'Launchpad' : 'Services');
+  setText(viewOverline, v === 'launchpad' ? 'Launchpad'
+    : v === 'services' ? 'Services' : 'Packages');
   setText(viewSub, v === 'launchpad'
     ? '一键启动与管理你的本地服务和批处理任务'
-    : '实时掌握本机监听端口与进程负载');
+    : v === 'services'
+      ? '实时掌握本机监听端口与进程负载'
+      : '监控 Homebrew 与 npm 全局包，一键更新升级');
+  setPackagesActive(v === 'packages');
 }
 navBtns.forEach(b => b.addEventListener('click', () => switchView(b.dataset.view)));
 railBtns.forEach(b => b.addEventListener('click', () => switchView(b.dataset.view)));
@@ -266,6 +282,7 @@ function render() {
     .filter(s => s.group === 'mine' && !s.hidden).length;
   setText(navCountLaunch, runningApps ? String(runningApps) : '');
   setText(navCountSvc, mineCount ? String(mineCount) : '');
+  setText(navCountPkg, runningJobsCount() ? String(runningJobsCount()) : '');
   setText(sideStats, '运行 ' + runningApps + ' · 服务 ' + mineCount +
     (state.data.consolePort ? ' · :' + state.data.consolePort : ''));
   applyUiTheme(currentUiTheme());
@@ -432,6 +449,18 @@ function paletteActions() {
   }
   items.push({ icon: 'layout-grid', title: '切换到启动台', hint: '视图', run: () => switchView('launchpad') });
   items.push({ icon: 'activity', title: '切换到服务监控', hint: '视图', run: () => switchView('services') });
+  items.push({ icon: 'package', title: '切换到包管理', hint: '视图 · Homebrew/npm', run: () => switchView('packages') });
+  items.push({ icon: 'package', title: 'brew list · 查看 Homebrew 包清单',
+    hint: 'str  → 现代管理', run: () => { switchView('packages'); applyPackagesFilter('homebrew', 'all'); } });
+  items.push({ icon: 'refresh-cw', title: 'brew update && brew upgrade',
+    hint: 'Homebrew · 一键更新+升级', run: () => runBrewUpdateAll() });
+  items.push({ icon: 'wrench', title: 'brew doctor', hint: 'Homebrew · 诊断系统', run: () => runBrewDoctor() });
+  items.push({ icon: 'trash-2', title: 'brew cleanup', hint: 'Homebrew · 清理旧版', run: () => runBrewCleanup() });
+  items.push({ icon: 'container', title: 'npm list -g · 查看 npm 全局包',
+    hint: 'npm · 查看清单', run: () => { switchView('packages'); applyPackagesFilter('npm', 'all'); } });
+  items.push({ icon: 'refresh-cw', title: 'npm update -g', hint: 'npm · 一键更新全局包', run: () => runNpmUpdateAll() });
+  items.push({ icon: 'wrench', title: 'npm doctor', hint: 'npm · 诊断环境', run: () => runNpmDoctor() });
+  items.push({ icon: 'trash-2', title: 'npm cache clean --force', hint: 'npm · 清理缓存', run: () => runNpmCacheClean() });
   items.push({
     icon: 'file-text',
     title: '打开日志中心',
@@ -601,8 +630,10 @@ setChildren(stopConsoleIcon, icon('power', 14));
 setChildren($('#githubLink'), icon('github', 15));
 setChildren($('#navIconLaunch'), icon('layout-grid', 15));
 setChildren($('#navIconSvc'), icon('activity', 15));
+setChildren($('#navIconPkg'), icon('package', 15));
 setChildren($('#railIconLaunch'), icon('rocket', 19));
 setChildren($('#railIconSvc'), icon('activity', 19));
+setChildren($('#railIconPkg'), icon('package', 19));
 setChildren($('#cmdkIcon'), icon('search', 14));
 setChildren($('#paletteIcon'), icon('search', 15));
 buildGlyphGrid();
@@ -610,6 +641,7 @@ initAppModal({ onAddService: $('#addSvcCard'), onAddTask: $('#addTaskCard') });
 initLogDrawer();
 initThemeToggle();
 initWidgets();
+initPackages();
 applyTheme();
 applyUiTheme(currentUiTheme());
 applyView();

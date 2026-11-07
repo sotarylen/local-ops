@@ -420,6 +420,14 @@ a.icon-btn { text-decoration: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
+.app-args {
+  margin-top: 4px;
+  font-family: var(--font-mono); font-size: 9.5px; line-height: 1.4;
+  color: var(--ink-4);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.app-args::before { content: '➤ '; opacity: .7; }
+
 /* 状态点 */
 .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--ink-4); }
 .status-dot.running, .status-dot.success {
@@ -650,6 +658,17 @@ body.dragging-on { cursor: grabbing; user-select: none; -webkit-user-select: non
   font-family: var(--font-mono); font-size: 10.5px; line-height: 1.6; color: var(--ink-2);
   background: var(--card-2); border: 1px solid var(--line); border-radius: 8px;
   padding: 8px 12px; word-break: break-all; white-space: pre-wrap;
+}
+.tr-script { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.tr-script-label {
+  flex: none; font-family: var(--font-mono); font-size: 9px; font-weight: 700;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-4);
+}
+.tr-script-path {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
+  background: var(--card-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 12px;
 }
 
 /* 关注进程表 */

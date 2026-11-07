@@ -869,9 +869,46 @@ _ORIGIN_APP_ALIASES = {
     "obsidian": ("Obsidian", "package"),
 }
 _ORIGIN_BUNDLE_RE = re.compile(r"/([^/]+)\.app/Contents/MacOS/", re.I)
+# 取完整 .app 包路径（comm 通常是绝对路径，如 /Applications/Ollama.app/Contents/MacOS/Ollama）
+_APP_BUNDLE_FULL_RE = re.compile(r"^(/.+?\.app)/Contents/", re.I)
 
 # 终端复用器（直接以 comm 命名，不进跳过表）
 _ORIGIN_MULTIPLEXERS = {"tmux": "tmux", "screen": "screen"}
+
+
+# ---------------------------------------------------------------- 作用文件解析
+# 从运行中进程的 argv 尽力推断「作用文件」：真正在跑的主脚本 / 可执行文件 /
+# 应用包。纯展示与定位用，不影响任何启停逻辑（与进程溯源同等级）。
+
+_PY_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?$", re.I)
+_NODE_FAMILY = {
+    "node", "deno", "bun", "bunx", "tsx", "ts-node", "nodemon",
+    "vite", "vitest", "eslint", "next", "nuxt", "remix",
+}
+_RUBY_FAMILY = {"ruby", "rails", "puma", "rackup", "bundle"}
+_PHP_FAMILY = {"php", "artisan"}
+_SHELL_FAMILY = {"bash", "sh", "zsh", "dash", "fish"}
+_PKG_MANAGERS = {"npm", "npx", "yarn", "pnpm", "pnpx", "bun", "bunx"}
+# 通用解释器名：兜底阶段绝不把这些二进制本身当作「作用文件」返回
+_INTERPRETER_NAMES = (
+    _NODE_FAMILY | _RUBY_FAMILY | _PHP_FAMILY | _PKG_MANAGERS
+    | {"python", "python2", "python3", "pypy", "pypy3",
+       "bash", "sh", "zsh", "uvicorn", "gunicorn"}
+)
+_SCRIPT_EXTS = {
+    ".py", ".pyw", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts",
+    ".tsx", ".vue", ".svelte", ".rb", ".php", ".sh", ".bash", ".zsh", ".command",
+}
+# 命中即视为「内联/模块执行」，后面没有可指向的脚本文件
+_INLINE_FLAGS = {
+    "-c", "-e", "-m", "--eval", "-r", "--require", "--loader", "--import",
+    "-p", "--print", "-i", "--interactive",
+}
+# 包管理器子命令：其后才是真正的脚本名（npm run dev → 跳过 run）
+_PKG_SUBCOMMANDS = {
+    "run", "start", "dev", "serve", "build", "test", "exec", "install",
+    "add", "create", "init", "develop", "watch", "compile", "generate", "g",
+}
 
 
 def origin_snapshot():
@@ -977,6 +1014,8 @@ def build_services(cfg, groups=None):
             "promoted": key in promoted,
             "appId": app["id"] if app else None,
             "appName": app["name"] if app else None,
+            # 作用文件（尽力判断）：argv 里真正在跑的主脚本/可执行/应用包
+            "script": service_script_file(comm, args, cwd),
             # 来源溯源（尽力判断）：哪个应用/AI 助手启动了这个进程
             "origin": attribute_origin(pid, origin_table),
         })
@@ -1233,6 +1272,7 @@ def build_apps(cfg, listeners, groups=None):
             "cwd": app.get("cwd"), "port": port,
             "emoji": app.get("emoji"), "glyph": app.get("glyph"), "icon": app.get("icon"),
             "favicon": app.get("favicon"),
+            "args": app.get("args"),
             "running": bool(live), "pid": pid,
             "uptimeSec": ((snap.get(pid) or listener_snap.get(pid) or {}).get("etime")
                           if pid else None),
@@ -1522,7 +1562,19 @@ def start_app(app):
     # 外层 shell 在 argv[0] 中持有随机标记并等待内层；内层等待用户命令
     # 留下的后台作业。因此进程组既可验证，也不会因启动脚本过早退出而失去锚点。
     outer_script = '/bin/bash -c "$1"\nconsole_status=$?\nexit "$console_status"'
-    inner_script = (app["command"] +
+    # 批处理任务的目标地址/参数：安全引用后追加到命令末尾。
+    # 逐 token 拆分并逐个 quote，避免任意输入注入到 bash -c 上下文。
+    task_args = ""
+    if (app.get("kind") or "service") == "task":
+        raw_args = app.get("args")
+        if isinstance(raw_args, str) and raw_args.strip():
+            try:
+                tokens = shlex.split(raw_args)
+            except ValueError:
+                tokens = raw_args.split()
+            task_args = " " + " ".join(
+                shlex.quote(tok) for tok in tokens if tok)
+    inner_script = (app["command"] + task_args +
                     '\nconsole_status=$?\nwait\nexit "$console_status"')
     try:
         header = "\n===== 启动于 %s =====\n" % time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1649,6 +1701,39 @@ def pick_path(what):
     return r.stdout.strip().rstrip("/") or None, False
 
 
+def nearest_existing_ancestor(path):
+    """路径或其最近仍存在的祖先目录；根目录不当作回退目标，全无返回 None。"""
+    p = os.path.abspath(os.path.expanduser(str(path)))
+    while p and p != os.path.dirname(p):
+        if os.path.exists(p):
+            return p
+        p = os.path.dirname(p)
+    return None
+
+
+def reveal_in_finder(path):
+    """在 Finder 中定位目标；文件用 open -R 选中，目录直接 open。
+
+    .app 包同样用 -R 只定位不启动（避免误启动 Docker/Ollama 这类守护）。
+    返回 (ok, error)。
+    """
+    if not path:
+        return False, "没有可定位的路径"
+    target = nearest_existing_ancestor(path)
+    if not target:
+        return False, "路径不存在: %s" % path
+    is_app = target.endswith(".app")
+    argv = (["open", "-R", target] if (is_app or not os.path.isdir(target))
+            else ["open", target])
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        return False, "无法在 Finder 中打开: %s" % e
+    if r.returncode != 0:
+        return False, "Finder 打开失败: %s" % (r.stderr.strip() or "未知错误")
+    return True, None
+
+
 def command_for_script(path):
     """按脚本类型生成可直接保存的 shell 命令，并安全引用任意文件名。"""
     normalized = os.path.abspath(os.path.expanduser(str(path)))
@@ -1656,6 +1741,8 @@ def command_for_script(path):
     suffix = os.path.splitext(normalized)[1].lower()
     if suffix == ".py":
         return "python3 -- %s" % quoted
+    if suffix in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts"):
+        return "node -- %s" % quoted
     if suffix == ".zsh":
         return "/bin/zsh -- %s" % quoted
     if suffix in (".sh", ".bash"):
@@ -1666,7 +1753,8 @@ def command_for_script(path):
     return "/bin/bash -- %s" % quoted
 
 
-SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".command"}
+SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".command",
+                   ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts"}
 SHELL_BUILTINS = {
     ".", ":", "[", "alias", "break", "cd", "command", "continue", "echo",
     "eval", "exec", "exit", "export", "false", "printf", "pwd", "read",
@@ -1751,6 +1839,156 @@ def _script_target(tokens, cwd):
         return (_resolve_command_path(executable, cwd), True,
                 not os.path.isabs(os.path.expanduser(executable)))
     return None, False, False
+
+
+# ---------------------------------------------------------------- 作用文件识别
+# 从运行中进程的 argv 推断「作用文件」：真正在跑的主脚本 / 可执行文件 / 应用包。
+# 只用于展示与 Finder 定位，不影响任何启停逻辑。
+
+# node 家族真正的内联执行（后面没有脚本文件可指）
+_NODE_INLINE = {"-e", "--eval", "-p", "--print", "-i", "--interactive"}
+# node 家族带值的 flag（-r preload、--require=…、--loader=… 等），连值一起跳过
+_NODE_VALUE_FLAG_PREFIXES = ("--require", "--loader", "--import", "--env-file",
+                             "--experimental-loader")
+_NODE_VALUE_FLAGS = {"-r"}
+
+
+def _script_tokenize(args):
+    """把进程 argv 切成 token；绝不抛异常，最坏退回朴素空格切分。"""
+    if not isinstance(args, str) or not args.strip():
+        return []
+    toks = _simple_command_tokens(args)
+    if toks is None:
+        try:
+            toks = shlex.split(args)
+        except ValueError:
+            toks = args.split()
+    return toks or []
+
+
+def _abs_script_candidate(tok, cwd):
+    """相对脚本路径对 cwd 解析为绝对路径；无 cwd 时返回 None。"""
+    p = os.path.expanduser(tok)
+    if not os.path.isabs(p):
+        if not cwd:
+            return None
+        p = os.path.join(cwd, p)
+    return os.path.normpath(p)
+
+
+def _looks_like_script(tok):
+    return "/" in tok or os.path.splitext(tok)[1].lower() in _SCRIPT_EXTS
+
+
+def _scan_script_args(toks, cwd, inline_flags, exts):
+    """python/ruby/php 等：跳过内联标志与普通 flag，取第一个脚本形位置参数。
+
+    命中内联标志返回 None（无文件可指）；带值 flag（-W/-X）连值一起跳过。
+    """
+    rest = toks[1:]
+    i = 0
+    if rest and rest[0] == "--":
+        i = 1
+    while i < len(rest):
+        tok = rest[i]
+        if tok in inline_flags:
+            return None
+        if tok.startswith("-"):
+            i += 2 if tok in ("-W", "-X") else 1
+            continue
+        if _looks_like_script(tok):
+            return _abs_script_candidate(tok, cwd)
+        return None
+    return None
+
+
+def _scan_js_args(toks, cwd, prog):
+    """node 家族 + npm/pnpm/yarn：跳过 flag 与其值、包管理器子命令，
+    取第一个脚本形位置参数。"""
+    rest = toks[1:]
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in _NODE_INLINE:
+            return None
+        if tok in _NODE_VALUE_FLAGS or tok.startswith(_NODE_VALUE_FLAG_PREFIXES):
+            i += 1 if "=" in tok else 2
+            continue
+        if tok.startswith("--inspect"):
+            # 可选值：--inspect=9229 单 token 已含值；--inspect script 的 script 是脚本
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if prog in _PKG_MANAGERS and i < len(rest) and rest[i] in _PKG_SUBCOMMANDS:
+        i += 1
+    for tok in rest[i:]:
+        if tok.startswith("-"):
+            continue
+        if _looks_like_script(tok):
+            return _abs_script_candidate(tok, cwd)
+        return None
+    return None
+
+
+def service_script_file(comm, args, cwd):
+    """从运行中进程的 argv 尽力推断「作用文件」绝对路径；无法识别返回 None。
+
+    优先级：解释器脚本 → .app 应用包 → cwd/package.json → 可执行文件兜底。
+    解释器优先：Python.app/Node 这类运行时包只在真正指向脚本时返回，绝不把
+    解释器运行时本身当作作用文件。相对路径对 cwd 解析；存在性在校验处决定，
+    不存在的路径按 None 处理，让 reveal 回退到项目目录。
+    """
+    comm = (comm or "").strip()
+    args = (args or "").strip()
+    cwd = (cwd or "").strip()
+
+    toks = _script_tokenize(args)
+    prog = (os.path.basename(toks[0]).lower() if toks
+            else os.path.basename(comm).lower())
+    is_interpreter = bool(_PY_RE.match(prog)) or prog in _INTERPRETER_NAMES
+
+    # 1) 解释器脚本
+    if toks:
+        script = None
+        if _PY_RE.match(prog):
+            script = _scan_script_args(toks, cwd, {"-m", "-c"}, {".py", ".pyw"})
+        elif prog in _NODE_FAMILY:
+            script = _scan_js_args(toks, cwd, prog)
+        elif prog in _RUBY_FAMILY:
+            script = _scan_script_args(toks, cwd, _INLINE_FLAGS, {".rb"})
+        elif prog in _PHP_FAMILY:
+            script = _scan_script_args(toks, cwd, _INLINE_FLAGS, {".php"})
+        elif prog in _SHELL_FAMILY:
+            script = _scan_script_args(toks, cwd, {"-c", "-i", "-s"},
+                                       {".sh", ".bash", ".zsh"})
+        # uvicorn/gunicorn 的 app.module:app 非文件 → 落到第 3 步
+        if script and os.path.isfile(script):
+            return script
+
+    # 2) .app 应用包（真正的 GUI 应用，例如 Docker/Ollama 的守护进程）
+    if not is_interpreter:
+        m = _APP_BUNDLE_FULL_RE.match(comm) or _APP_BUNDLE_FULL_RE.search(args)
+        if m and os.path.isdir(m.group(1)):
+            return m.group(1)
+
+    # 3) 包管理器 → cwd/package.json
+    if prog in _PKG_MANAGERS and cwd:
+        pkg = os.path.join(cwd, "package.json")
+        if os.path.isfile(pkg):
+            return pkg
+
+    # 4) 兜底：真实存在的可执行文件（排除通用解释器与系统目录）
+    if comm and "/" in comm and not comm.startswith(SYSTEM_PATH_PREFIXES):
+        if os.path.basename(comm).lower() not in _INTERPRETER_NAMES:
+            if os.path.isfile(comm):
+                return comm
+    return None
 
 
 def inspect_app_health(app):
@@ -2708,7 +2946,398 @@ def validate_app_fields(data, partial):
         fields["kind"] = "service"
     if fields.get("kind") == "task":
         fields["port"] = None  # 批处理任务无端口语义
+    if "args" in data:
+        v = data["args"]
+        if v is not None and not isinstance(v, str):
+            return None, "args 必须是字符串或 null"
+        fields["args"] = (v or "").strip() or None
+    elif not partial:
+        fields["args"] = None
     return fields, None
+
+
+# ---------------------------------------------------------------- 包管理
+
+PACKAGES_SCAN_TTL_SEC = 90
+PACKAGES_SCAN_TIMEOUT_SEC = 120
+PACKAGES_TOOL_TIMEOUT_SEC = 10
+PACKAGES_MAX_JOBS = 20
+PACKAGE_NAME_RE = re.compile(
+    r"^@?[A-Za-z0-9][A-Za-z0-9+._-]*"
+    r"(?:/[A-Za-z0-9][A-Za-z0-9+._-]*){0,2}$")
+PACKAGE_JOB_ROUTE_RE = re.compile(
+    r"^/api/packages/jobs/(pkg-[0-9a-f]{8})(?:/(logs|stop))?$")
+
+_PACKAGES_CACHE_LOCK = threading.RLock()
+_PACKAGES_CACHE = {}          # {"at": float, "data": dict}
+_PACKAGES_JOBS_LOCK = threading.RLock()
+_PACKAGES_JOBS = {}           # job_id -> job dict（含私有 proc 字段）
+_PACKAGES_JOBS_ORDER = []     # job_id，新的在前
+
+
+def _package_launch_env():
+    """包管理命令的启动环境：补齐常见工具 PATH，并关闭 brew 自动更新噪音。"""
+    env = build_launch_env("")
+    env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    env["HOMEBREW_NO_INSTALL_CLEANUP"] = "1"
+    env["HOMEBREW_NO_ENV_HINTS"] = "1"
+    env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
+    return env
+
+
+def _tool_in_env_path(name, env):
+    for directory in env.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _run_capture(args, env, timeout, max_bytes=1_048_576):
+    """运行命令并返回 (returncode, stdout, stderr)，任何异常都不上抛。"""
+    try:
+        result = subprocess.run(args, capture_output=True, text=True,
+                                errors="replace", timeout=timeout, env=env)
+        return (result.returncode,
+                (result.stdout or "")[:max_bytes],
+                (result.stderr or "")[:max_bytes])
+    except subprocess.TimeoutExpired:
+        return -1, "", "命令执行超时"
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def _tool_version_line(tool, env):
+    code, out, _ = _run_capture([tool, "--version"], env,
+                                PACKAGES_TOOL_TIMEOUT_SEC)
+    if code == 0 and out.strip():
+        return out.splitlines()[0].strip()[:64]
+    return None
+
+
+def _scan_error(err, out):
+    tail = (err or out).strip().splitlines()
+    return (tail[-1][:160] if tail else "扫描失败")
+
+
+def scan_homebrew(env):
+    """brew outdated --json=v2 + brew list → 已安装清单与可更新标记。只读。"""
+    tool = _tool_in_env_path("brew", env)
+    if not tool:
+        return {"available": False, "version": None, "packages": [],
+                "error": "未找到 Homebrew（brew 不在 PATH 中）"}
+    code, out, err = _run_capture(
+        [tool, "outdated", "--json=v2"], env, PACKAGES_SCAN_TIMEOUT_SEC)
+    result = {"available": True, "version": _tool_version_line(tool, env),
+              "packages": [], "error": None}
+    outdated = {}
+    if code != 0:
+        result["error"] = _scan_error(err, out)
+    else:
+        try:
+            data = json.loads(out or "{}")
+        except Exception:
+            result["error"] = "brew outdated 输出无法解析"
+            data = {}
+        for raw_kind in ("formulae", "casks"):
+            kind = raw_kind.rstrip("e")   # formula / cask
+            for entry in data.get(raw_kind) or []:
+                outdated[(kind, entry.get("name") or "")] = (
+                    (entry.get("installed_versions") or [None])[0] or "?",
+                    entry.get("current_version") or "?",
+                    bool(entry.get("pinned")))
+    # 已安装清单（本地读取，很快）
+    installed = {}
+    list_codes = []
+    for raw_kind in ("formulae", "casks"):
+        kind = raw_kind.rstrip("e")
+        lcode, lout, _ = _run_capture(
+            [tool, "list", "--%s" % raw_kind, "--versions"],
+            env, PACKAGES_TOOL_TIMEOUT_SEC)
+        list_codes.append(lcode)
+        for line in (lout or "").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            name = parts[0]
+            version = parts[1] if len(parts) > 1 else "?"
+            installed[(kind, name)] = version
+    if 0 not in list_codes:
+        result["error"] = result["error"] or "brew list 读取失败"
+    for (kind, name), version in sorted(installed.items()):
+        latest = None
+        pinned = False
+        outdated_flag = False
+        if (kind, name) in outdated:
+            _, latest, pinned = outdated[(kind, name)]
+            outdated_flag = True
+        result["packages"].append({
+            "manager": "homebrew",
+            "kind": kind,
+            "name": name,
+            "current": version,
+            "latest": latest,
+            "outdated": outdated_flag,
+            "pinned": pinned,
+        })
+    return result
+
+
+def scan_npm(env):
+    """npm outdated -g --json + npm ls -g → 全局包清单与可更新标记。只读。"""
+    tool = _tool_in_env_path("npm", env)
+    if not tool:
+        return {"available": False, "version": None, "packages": [],
+                "error": "未找到 npm（node/npm 不在 PATH 中）"}
+    code, out, err = _run_capture(
+        [tool, "outdated", "-g", "--json"], env, PACKAGES_SCAN_TIMEOUT_SEC)
+    result = {"available": True, "version": _tool_version_line(tool, env),
+              "packages": [], "error": None}
+    outdated = {}
+    if code != 0:
+        result["error"] = _scan_error(err, out)
+    else:
+        try:
+            data = json.loads(out or "{}")
+        except Exception:
+            result["error"] = "npm outdated 输出无法解析"
+            data = {}
+        for name, info in (data or {}).items():
+            outdated[name] = {
+                "current": (info or {}).get("current") or "?",
+                "latest": ((info or {}).get("latest")
+                           or (info or {}).get("wanted") or "?"),
+            }
+    # 已安装清单（本地读取，很快；npm ls 即使非零退出也可能带有效 JSON）
+    installed = {}
+    lcode, lout, lerr = _run_capture(
+        [tool, "ls", "-g", "--depth=0", "--json"], env,
+        PACKAGES_TOOL_TIMEOUT_SEC)
+    try:
+        ls_data = json.loads(lout or "{}")
+        installed = (ls_data.get("dependencies") or {})
+    except Exception:
+        result["error"] = result["error"] or "npm ls 输出无法解析"
+    if lcode != 0:
+        result["error"] = result["error"] or _scan_error(lerr, lout)
+    for name, info in sorted(installed.items()):
+        meta = outdated.get(name)
+        result["packages"].append({
+            "manager": "npm",
+            "kind": "global",
+            "name": name,
+            "current": (info or {}).get("version") or "?",
+            "latest": (meta or {}).get("latest"),
+            "outdated": name in outdated,
+            "pinned": False,
+        })
+    return result
+
+
+def _homebrew_jobs_running():
+    with _PACKAGES_JOBS_LOCK:
+        return any(job.get("manager") == "homebrew"
+                   and job.get("status") == "running"
+                   for job in _PACKAGES_JOBS.values())
+
+
+def get_packages_snapshot(force=False):
+    """包清单（短 TTL 缓存）；force 时重新扫描。扫描在请求线程内同步执行。
+
+    Homebrew 不允许并发命令：有 Homebrew 升级任务运行中时跳过 brew 扫描，
+    返回带 stale 标记的旧数据（npm 仍可独立扫描）。
+    """
+    global _PACKAGES_CACHE
+    now = time.time()
+    with _PACKAGES_CACHE_LOCK:
+        cached = _PACKAGES_CACHE
+        if (not force and cached
+                and now - cached["at"] < PACKAGES_SCAN_TTL_SEC):
+            return cached["data"]
+    env = _package_launch_env()
+    brew_busy = _homebrew_jobs_running()
+    data = {"scannedAt": int(now), "stale": False, "staleReason": None}
+    if brew_busy:
+        data["stale"] = True
+        data["staleReason"] = "Homebrew 任务运行中，扫描已暂停"
+        if cached:
+            data["scannedAt"] = cached["data"].get("scannedAt", int(now))
+            data["homebrew"] = dict(cached["data"]["homebrew"])
+        else:
+            data["homebrew"] = {"available": False, "version": None,
+                                "packages": [],
+                                "error": "Homebrew 任务运行中，扫描已暂停"}
+        data["npm"] = scan_npm(env)
+    else:
+        data["homebrew"] = scan_homebrew(env)
+        data["npm"] = scan_npm(env)
+    with _PACKAGES_CACHE_LOCK:
+        _PACKAGES_CACHE = {"at": time.time(), "data": data}
+    return data
+
+
+def build_package_command(manager, name=None, cask=False):
+    """构建升级命令；name 必须通过白名单校验，防止命令注入。"""
+    if manager not in ("homebrew", "npm"):
+        raise ValueError("manager 必须是 homebrew/npm")
+    if name is not None and not PACKAGE_NAME_RE.fullmatch(name):
+        raise ValueError("包名包含非法字符")
+    if manager == "homebrew":
+        if name is None:
+            return "brew upgrade"
+        if cask:
+            return "brew upgrade --cask '%s'" % name
+        return "brew upgrade '%s'" % name
+    if name is None:
+        return "npm update -g"
+    return "npm update -g '%s'" % name
+
+
+PACKAGE_ACTIONS = {
+    # action: (manager → (command, target_label))
+    # 命令字符串不进行任何用户输入插值，与用户最近的唯一交互面是 name/cask。
+    "homebrew": {
+        "upgrade":      ("brew upgrade", "升级all"),
+        "update-index": ("brew update", "更新索引"),
+        "doctor":       ("brew doctor", "诊断"),
+        "cleanup":      ("brew cleanup", "清理"),
+        "update-all":   ("brew update && brew upgrade", "更新+升级"),
+    },
+    "npm": {
+        "upgrade":     ("npm update -g", "升级all"),
+        "doctor":      ("npm doctor", "诊断"),
+        "cache-clean": ("npm cache clean --force", "清理缓存"),
+        "update-all":  ("npm update -g", "更新all"),
+    },
+}
+
+
+def build_action_command(manager, action, name=None, cask=False):
+    """根据 action 映射出具体命令。name/cask 仅用于 upgrade 单一包；其他动作
+    一律走预定义命令字符串，确保不可被用户输入污染。"""
+    if manager not in ("homebrew", "npm"):
+        raise ValueError("manager 必须是 homebrew/npm")
+    actions = PACKAGE_ACTIONS.get(manager)
+    if action not in actions:
+        raise ValueError("不支持的包管理动作: %s" % action)
+    if action in ("upgrade",) and name is not None:
+        # 复用单包升级命令（与 build_package_command 相同的白名单校验）
+        return build_package_command(manager, name, cask)
+    if action in ("upgrade",) and name is None:
+        # 没有 name 时调用方常用 'update-all'，但保留 'upgrade' 入口以语义连贯
+        cmd = actions[action][0]
+        return cmd
+    return actions[action][0]
+
+
+def _public_package_job(job):
+    return {key: value for key, value in job.items() if key != "proc"}
+
+
+def package_jobs_list():
+    with _PACKAGES_JOBS_LOCK:
+        return [_public_package_job(_PACKAGES_JOBS[job_id])
+                for job_id in _PACKAGES_JOBS_ORDER
+                if job_id in _PACKAGES_JOBS]
+
+
+def prune_package_jobs_locked():
+    """内存只保留最近 PACKAGES_MAX_JOBS 个已结束任务，并删除其日志文件。"""
+    for job_id in list(reversed(_PACKAGES_JOBS_ORDER)):
+        if len(_PACKAGES_JOBS_ORDER) <= PACKAGES_MAX_JOBS:
+            return
+        job = _PACKAGES_JOBS.get(job_id)
+        if job and job.get("status") == "running":
+            continue
+        _PACKAGES_JOBS_ORDER.remove(job_id)
+        _PACKAGES_JOBS.pop(job_id, None)
+        try:
+            os.remove(os.path.join(LOGS_DIR, "%s.log" % job_id))
+        except OSError:
+            pass
+
+
+def _watch_package_job(job_id):
+    """后台线程等待升级任务退出，按退出码写入结果状态。"""
+    with _PACKAGES_JOBS_LOCK:
+        job = _PACKAGES_JOBS.get(job_id)
+    if not job:
+        return
+    proc = job["proc"]
+    code = proc.wait()
+    ended = time.time()
+    with _PACKAGES_JOBS_LOCK:
+        job = _PACKAGES_JOBS.get(job_id)
+        if not job:
+            return
+        job["exitCode"] = code
+        job["finishedAt"] = int(ended)
+        job["durationSec"] = round(max(0.0, ended - job["startedAt"]), 1)
+        if job["status"] == "running":
+            job["status"] = ("stopped" if job.get("stopRequested")
+                             else classify_task_exit(code))
+
+
+def start_package_job(manager, action="upgrade", name=None, cask=False):
+    """启动一个包管理任务。返回 (job, error)。"""
+    try:
+        command = build_action_command(manager, action, name, cask)
+    except ValueError as exc:
+        return None, str(exc)
+    target = name or PACKAGE_ACTIONS.get(manager, {}).get(action, ("", ""))[1] or "全部"
+    _ensure_private_dir(LOGS_DIR)
+    job_id = "pkg-" + secrets.token_hex(4)
+    log_path = os.path.join(LOGS_DIR, "%s.log" % job_id)
+    rotate_log_file(log_path)
+    try:
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                         0o600)
+        os.fchmod(log_fd, 0o600)
+        logf = os.fdopen(log_fd, "ab", buffering=0)
+    except OSError as exc:
+        return None, "无法打开日志文件: %s" % exc
+    env = _package_launch_env()
+    env[RUN_TOKEN_ENV] = secrets.token_urlsafe(24)
+    header = "\n===== %s 于 %s =====\n" % (
+        command, time.strftime("%Y-%m-%d %H:%M:%S"))
+    try:
+        logf.write(header.encode("utf-8"))
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", command],
+            cwd=os.path.expanduser("~"), stdout=logf,
+            stderr=subprocess.STDOUT, start_new_session=True, env=env)
+    except Exception as exc:
+        logf.close()
+        return None, "启动失败: %s" % exc
+    logf.close()   # 子进程已持有副本，父进程关闭避免 fd 泄漏
+    job = {
+        "id": job_id, "manager": manager, "action": action,
+        "target": target, "cask": bool(cask),
+        "status": "running", "pid": proc.pid,
+        "startedAt": int(time.time()), "finishedAt": None,
+        "exitCode": None, "durationSec": None, "proc": proc,
+    }
+    with _PACKAGES_JOBS_LOCK:
+        _PACKAGES_JOBS[job_id] = job
+        _PACKAGES_JOBS_ORDER.insert(0, job_id)
+        prune_package_jobs_locked()
+    threading.Thread(target=_watch_package_job, args=(job_id,),
+                     daemon=True).start()
+    return _public_package_job(job), None
+
+
+def stop_package_job(job_id):
+    """中止运行中的包管理任务（SIGTERM 到进程组）。返回 (ok, error)。"""
+    with _PACKAGES_JOBS_LOCK:
+        job = _PACKAGES_JOBS.get(job_id)
+        if not job:
+            return False, "任务不存在"
+        if job.get("status") != "running":
+            return False, "任务已结束"
+        job["stopRequested"] = True
+    return stop_pid_tree(job["pid"])
 
 
 # ---------------------------------------------------------------- HTTP 处理
@@ -3009,6 +3638,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/console/log":
                 self.handle_console_log(parsed.query)
                 return
+            if path == "/api/packages":
+                query = urllib.parse.parse_qs(parsed.query)
+                force = (query.get("refresh") or ["0"])[0] in ("1", "true")
+                self.send_json(get_packages_snapshot(force=force))
+                return
+            if path == "/api/packages/jobs":
+                self.send_json({"ok": True, "jobs": package_jobs_list()})
+                return
+            pkg_m = PACKAGE_JOB_ROUTE_RE.match(path)
+            if pkg_m and pkg_m.group(2) == "logs":
+                self.send_json({"text": read_log_tail(
+                    pkg_m.group(1), self._parse_log_tail(parsed.query))})
+                return
             m = APP_ROUTE_RE.match(path)
             if m and m.group(2) == "logs":
                 self.handle_logs(m.group(1), parsed.query)
@@ -3108,6 +3750,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/services/flag":
                 self.handle_flag()
                 return
+            if path == "/api/services/reveal":
+                self.handle_service_reveal()
+                return
+            if path == "/api/services/delete":
+                self.handle_service_delete()
+                return
             if path == "/api/watch":
                 self.handle_watch()
                 return
@@ -3133,6 +3781,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/apps/reorder":
                 self.handle_apps_reorder()
+                return
+            if path == "/api/packages/upgrade":
+                self.handle_package_upgrade()
+                return
+            if path == "/api/packages/update-index":
+                self.handle_package_update_index()
+                return
+            if path == "/api/packages/run":
+                self.handle_package_run()
+                return
+            pkg_m = PACKAGE_JOB_ROUTE_RE.match(path)
+            if pkg_m and pkg_m.group(2) == "stop":
+                self.discard_body()
+                self.handle_package_job_stop(pkg_m.group(1))
                 return
             m = APP_ROUTE_RE.match(path)
             if m:
@@ -3221,6 +3883,80 @@ class Handler(BaseHTTPRequestHandler):
         self.server.cfg.update(lambda d: d.__setitem__("uiTheme", theme_id))
         self.send_json({"ok": True, "theme": theme_id})
 
+    def handle_package_upgrade(self):
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err)
+            return
+        manager = data.get("manager")
+        name = data.get("name")
+        cask = bool(data.get("cask"))
+        if manager not in ("homebrew", "npm"):
+            self.send_err(400, "manager 必须是 homebrew/npm")
+            return
+        if name is not None and not isinstance(name, str):
+            self.send_err(400, "name 必须是字符串或 null")
+            return
+        job, error = start_package_job(manager, "upgrade", name, cask)
+        if error:
+            self.send_err(400, error)
+            return
+        with _PACKAGES_CACHE_LOCK:
+            _PACKAGES_CACHE.clear()   # 升级会改变包状态，作废扫描缓存
+        self.send_json({"ok": True, "job": job})
+
+    def handle_package_update_index(self):
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err)
+            return
+        manager = data.get("manager")
+        if manager != "homebrew":
+            self.send_err(400, "更新索引仅支持 Homebrew")
+            return
+        job, error = start_package_job("homebrew", "update-index")
+        if error:
+            self.send_err(400, error)
+            return
+        with _PACKAGES_CACHE_LOCK:
+            _PACKAGES_CACHE.clear()
+        self.send_json({"ok": True, "job": job})
+
+    def handle_package_run(self):
+        """通用包管理动作入口：doctor / cleanup / cache-clean / update-all / …"""
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err)
+            return
+        manager = data.get("manager")
+        action = data.get("action")
+        name = data.get("name")
+        if manager not in ("homebrew", "npm"):
+            self.send_err(400, "manager 必须是 homebrew/npm")
+            return
+        if not isinstance(action, str) or not action:
+            self.send_err(400, "action 必须是字符串")
+            return
+        if name is not None and not isinstance(name, str):
+            self.send_err(400, "name 必须是字符串或 null")
+            return
+        cask = bool(data.get("cask"))
+        job, error = start_package_job(manager, action, name, cask)
+        if error:
+            self.send_err(400, error)
+            return
+        # 升级 / 更新索引 / update-all 都可能改变包状态
+        with _PACKAGES_CACHE_LOCK:
+            _PACKAGES_CACHE.clear()
+        self.send_json({"ok": True, "job": job})
+
+    def handle_package_job_stop(self, job_id):
+        ok, error = stop_package_job(job_id)
+        if not ok:
+            self.send_err(400, error)
+            return
+        self.send_json({"ok": True})
+
     def handle_console_restart(self):
         reserved, current, helper_pid = self.server.reserve_console_action("restart")
         if not reserved:
@@ -3300,6 +4036,65 @@ class Handler(BaseHTTPRequestHandler):
         self.server.cfg.update(op)
         self.send_json({"ok": True})
 
+    def handle_service_reveal(self):
+        """在 Finder 中定位服务的作用文件。只接受 pid，路径一律服务端派生，
+        绝不把客户端传来的任意路径交给 open（watched 进程也无需 script 字段）。"""
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err)
+            return
+        pid = data.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            self.send_err(400, "缺少字段 pid（正整数）")
+            return
+        if pid == SELF_PID:
+            self.send_err(400, "不能定位总控台自身进程")
+            return
+        info = ps_snapshot({pid}, with_uid=True).get(pid)
+        if not info or info.get("uid") != SELF_UID:
+            self.send_err(404, "进程不存在或不属于当前用户")
+            return
+        comm = info.get("comm") or ""
+        args = info.get("args") or comm
+        cwd = lsof_cwds([pid]).get(pid)
+        path = service_script_file(comm, args, cwd) or cwd
+        if not path:
+            self.send_err(404, "无法确定该进程的作用文件或工作目录")
+            return
+        ok, err = reveal_in_finder(path)
+        if not ok:
+            self.send_json({"ok": False, "error": err})
+            return
+        self.send_json({"ok": True, "path": path})
+
+    def handle_service_delete(self):
+        """停止进程并从列表移除（持久 hidden）。进程已退出视为幂等成功；
+        自身/跨用户/无权限等错误则拒绝且不隐藏。"""
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err)
+            return
+        pid, key = data.get("pid"), data.get("key")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            self.send_err(400, "缺少字段 pid（正整数）")
+            return
+        if key is not None and (not isinstance(key, str) or not key):
+            self.send_err(400, "key 必须是非空字符串")
+            return
+        ok, err = kill_process(pid, False)
+        if not ok and err != "进程不存在":
+            self.send_json({"ok": False, "error": err})
+            return
+        if key:
+            def op(c):
+                lst = c.setdefault("hidden", [])
+                if key not in lst:
+                    lst.append(key)
+            self.server.cfg.update(op)  # 内部已失效状态缓存
+        else:
+            invalidate_state_cache()
+        self.send_json({"ok": True, "hidden": bool(key)})
+
     def handle_watch(self):
         data, err = self.read_json_body()
         if err:
@@ -3350,6 +4145,7 @@ class Handler(BaseHTTPRequestHandler):
                "command": fields["command"], "cwd": fields["cwd"],
                "port": fields["port"], "emoji": fields["emoji"],
                "glyph": fields["glyph"], "kind": fields["kind"],
+               "args": fields.get("args"),
                "icon": None, "favicon": None, "lastPid": None,
                "lastPgid": None, "runToken": None,
                "attached": False, "lastExit": None,

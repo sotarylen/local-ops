@@ -35,6 +35,10 @@
         <span class="rail-ic" id="railIconSvc" aria-hidden="true"></span>
         <span class="rail-label">服务监控</span>
       </button>
+      <button class="rail-btn" id="rail-packages" type="button" data-view="packages" aria-label="包管理">
+        <span class="rail-ic" id="railIconPkg" aria-hidden="true"></span>
+        <span class="rail-label">包管理</span>
+      </button>
       <button class="rail-btn" id="rail-logs" type="button" data-action="logs" aria-label="日志中心">
         <span class="rail-ic" id="railIconLogs" aria-hidden="true"></span>
         <span class="rail-label">日志中心</span>
@@ -77,6 +81,11 @@
             <span class="nav-ic" id="navIconSvc" aria-hidden="true"></span>
             <span class="nav-label">服务监控</span>
             <span class="nav-count" id="navCountSvc"></span>
+          </button>
+          <button class="nav-btn" id="tab-packages" type="button" role="tab" aria-selected="false" aria-controls="view-packages" tabindex="-1" data-view="packages">
+            <span class="nav-ic" id="navIconPkg" aria-hidden="true"></span>
+            <span class="nav-label">包管理</span>
+            <span class="nav-count" id="navCountPkg"></span>
           </button>
         </nav>
 
@@ -347,6 +356,105 @@
             </section>
 
           </section>
+
+          <!-- ===== 包管理视图 ===== -->
+          <section class="view" id="view-packages" role="tabpanel" aria-labelledby="tab-packages" aria-hidden="true">
+
+            <!-- 包管理概览 -->
+            <div class="ov-row" id="pkgOvRow">
+              <div class="ov">
+                <span class="ov-icon tone-green" data-ov-icon="package" aria-hidden="true"></span>
+                <div class="ov-body">
+                  <div class="ov-label">Homebrew 可更新</div>
+                  <div class="ov-main"><span class="ov-num" id="pkgStatBrew">—</span></div>
+                  <div class="ov-sub" id="pkgStatBrewSub">—</div>
+                </div>
+              </div>
+              <div class="ov">
+                <span class="ov-icon tone-purple" data-ov-icon="container" aria-hidden="true"></span>
+                <div class="ov-body">
+                  <div class="ov-label">npm 可更新</div>
+                  <div class="ov-main"><span class="ov-num" id="pkgStatNpm">—</span></div>
+                  <div class="ov-sub" id="pkgStatNpmSub">—</div>
+                </div>
+              </div>
+              <div class="ov">
+                <span class="ov-icon tone-cyan" data-ov-icon="terminal" aria-hidden="true"></span>
+                <div class="ov-body">
+                  <div class="ov-label">升级任务</div>
+                  <div class="ov-main"><span class="ov-num" id="pkgStatJobs">0</span></div>
+                  <div class="ov-sub" id="pkgStatJobsSub">无进行中任务</div>
+                </div>
+              </div>
+              <div class="ov">
+                <span class="ov-icon tone-grey" data-ov-icon="clock" aria-hidden="true"></span>
+                <div class="ov-body">
+                  <div class="ov-label">上次扫描</div>
+                  <div class="ov-main"><span class="ov-num ov-time" id="pkgStatTime">--:--:--</span></div>
+                  <div class="ov-sub" id="pkgStatScanSub">缓存 90 秒</div>
+                </div>
+              </div>
+              <div class="ov">
+                <span class="ov-icon tone-blue" data-ov-icon="wrench" aria-hidden="true"></span>
+                <div class="ov-body">
+                  <div class="ov-label">Homebrew</div>
+                  <div class="ov-main"><span class="ov-num ov-mono pkg-ver" id="pkgStatBrewVer">—</span></div>
+                  <div class="ov-sub" id="pkgStatBrewVerSub">—</div>
+                </div>
+              </div>
+              <div class="ov">
+                <span class="ov-icon tone-amber" data-ov-icon="code" aria-hidden="true"></span>
+                <div class="ov-body">
+                  <div class="ov-label">npm</div>
+                  <div class="ov-main"><span class="ov-num ov-mono pkg-ver" id="pkgStatNpmVer">—</span></div>
+                  <div class="ov-sub" id="pkgStatNpmVerSub">—</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 包管理操作条 -->
+            <div class="pkg-toolbar" role="group" aria-label="包管理操作">
+              <button class="qa-chip" id="pkgScanBtn" type="button"><span class="qa-ic" data-qa-icon="refresh-cw" aria-hidden="true"></span>重新扫描</button>
+              <button class="qa-chip" id="pkgUpdateIndexBtn" type="button"><span class="qa-ic" data-qa-icon="download" aria-hidden="true"></span>更新 Homebrew 索引</button>
+              <span class="pkg-toolbar-note mono" id="pkgToolbarNote" role="status" aria-live="polite"></span>
+            </div>
+
+            <!-- Homebrew 可更新 -->
+            <section class="panel">
+              <div class="sec-label"><span>Homebrew · 可更新</span><span class="sec-count" id="brewSecCount"></span><i></i><div class="filter-row" id="brewFilter" role="group" aria-label="筛选 Homebrew 包"></div></div>
+              <div class="pkg-list" id="brewList" role="list"></div>
+              <div class="empty-state" id="brewEmpty" hidden>
+                <div class="empty-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></svg></div>
+                <p id="brewEmptyText">所有 Homebrew 包均为最新版本</p>
+              </div>
+            </section>
+
+            <!-- npm 可更新 -->
+            <section class="panel">
+              <div class="sec-label"><span>npm · 全局可更新</span><span class="sec-count" id="npmSecCount"></span><i></i><div class="filter-row" id="npmFilter" role="group" aria-label="筛选 npm 包"></div></div>
+              <div class="pkg-list" id="npmList" role="list"></div>
+              <div class="empty-state" id="npmEmpty" hidden>
+                <div class="empty-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></svg></div>
+                <p id="npmEmptyText">所有 npm 全局包均为最新版本</p>
+              </div>
+            </section>
+
+            <!-- 升级任务 -->
+            <section class="panel">
+              <div class="sec-label"><span>Upgrades · 升级任务</span><span class="sec-count" id="jobsSecCount"></span><i></i></div>
+              <div class="tbl tbl-pkg" role="table" aria-label="包管理升级任务">
+                <div class="tr th" role="row">
+                  <span class="c-dot" role="columnheader"><span class="sr-only">状态</span></span><span class="c-title" role="columnheader">任务</span><span class="c-pid" role="columnheader">PID</span><span class="c-load" role="columnheader">耗时</span><span class="c-up" role="columnheader">开始时间</span><span class="c-status" role="columnheader">状态</span><span class="c-act" role="columnheader">操作</span>
+                </div>
+                <div class="tbl-body" id="pkgJobsList" role="rowgroup"></div>
+                <div class="empty-state" id="pkgJobsEmpty" role="row" hidden>
+                  <div class="empty-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg></div>
+                  <p role="cell" aria-colspan="6">暂无升级任务</p>
+                </div>
+              </div>
+            </section>
+
+          </section>
         </div>
 
         <!-- ===== 右侧信息栏 ===== -->
@@ -402,6 +510,23 @@
                 </div>
               </div>
               <div class="top5-list" id="topResS"></div>
+            </section>
+          </div>
+
+          <!-- 包管理侧栏 -->
+          <div class="side-stack" id="sidePkg" hidden>
+            <section class="widget" aria-labelledby="pkgQuickTitle">
+              <div class="widget-head"><h3 id="pkgQuickTitle">快捷操作</h3></div>
+              <div class="quick-list">
+                <button class="quick-item" type="button" data-pkg="scan"><span class="qa-ic" data-qa-icon="refresh-cw" aria-hidden="true"></span>重新扫描包</button>
+                <button class="quick-item" type="button" data-pkg="upgrade-brew"><span class="qa-ic" data-qa-icon="package" aria-hidden="true"></span>升级全部 Homebrew 包</button>
+                <button class="quick-item" type="button" data-pkg="upgrade-npm"><span class="qa-ic" data-qa-icon="container" aria-hidden="true"></span>升级全部 npm 全局包</button>
+                <button class="quick-item" type="button" data-pkg="update-index"><span class="qa-ic" data-qa-icon="download" aria-hidden="true"></span>更新 Homebrew 索引</button>
+              </div>
+            </section>
+            <section class="widget tips" aria-labelledby="pkgTipsTitle">
+              <div class="widget-head"><h3 id="pkgTipsTitle">小贴士</h3><span class="tips-ic" id="pkgTipsIcon" aria-hidden="true"></span></div>
+              <p class="tips-text" id="pkgTipsText">扫描结果缓存 90 秒；点「重新扫描」强制刷新。升级会以批处理任务方式后台运行，可在日志中心查看实时输出。</p>
             </section>
           </div>
 
@@ -468,6 +593,14 @@
       <label for="fPort">端口</label>
       <input id="fPort" type="number" min="1" max="65535" step="1" inputmode="numeric"
         placeholder="可选，用于状态检测与快速打开">
+    </div>
+    <div class="field" id="argsField" hidden>
+      <div class="field-head">
+        <label for="fArgs">目标地址 / 参数</label>
+      </div>
+      <input id="fArgs" autocomplete="off"
+        placeholder="可选。如：https://tw.xchina.co/photo/id-xxxx/1.html（运行时会追加到命令末尾）">
+      <p class="hint">仅批处理任务使用：填入目标地址等参数，运行命令后自动生效</p>
     </div>
     <details class="appearance-details" id="appearanceDetails">
       <summary>

@@ -164,6 +164,102 @@ class ScriptCommandTests(unittest.TestCase):
                 ["/bin/bash", "--", path])
 
 
+class ServiceScriptFileTests(unittest.TestCase):
+    """service_script_file：从运行中进程 argv 推断「作用文件」。"""
+
+    def test_app_bundle_is_detected_from_comm(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = os.path.join(td, "MyApp.app")
+            os.makedirs(os.path.join(bundle, "Contents", "MacOS"))
+            comm = os.path.join(bundle, "Contents", "MacOS", "MyApp")
+            self.assertEqual(
+                server.service_script_file(comm, comm, td), bundle)
+
+    def test_node_absolute_and_relative_scripts(self):
+        with tempfile.TemporaryDirectory() as td:
+            mjs = os.path.join(td, "daemon.mjs")
+            open(mjs, "w", encoding="utf-8").close()
+            self.assertEqual(
+                server.service_script_file(
+                    "/usr/local/bin/node", "node %s --port 8787" % mjs, td),
+                mjs)
+            self.assertEqual(
+                server.service_script_file("node", "node daemon.mjs", td), mjs)
+
+    def test_node_inline_execution_has_no_script_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(
+                server.service_script_file("node", 'node -e "console.log(1)"', td))
+            self.assertIsNone(
+                server.service_script_file("node", "node -p 1+1", td))
+
+    def test_node_value_flags_are_skipped_with_their_value(self):
+        with tempfile.TemporaryDirectory() as td:
+            main = os.path.join(td, "src", "main.ts")
+            os.makedirs(os.path.dirname(main), exist_ok=True)
+            open(main, "w", encoding="utf-8").close()
+            self.assertEqual(
+                server.service_script_file("node", "node -r tsx src/main.ts", td),
+                main)
+            self.assertEqual(
+                server.service_script_file("node", "node --inspect src/main.ts", td),
+                main)
+
+    def test_python_script_vs_module_invocation(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = os.path.join(td, "app.py")
+            open(app, "w", encoding="utf-8").close()
+            self.assertEqual(
+                server.service_script_file("python3", "python3 app.py", td), app)
+            self.assertIsNone(
+                server.service_script_file("python3", "python3 -m http.server", td))
+            self.assertIsNone(
+                server.service_script_file("python", "python -c 'print(1)'", td))
+
+    def test_uvicorn_module_style_has_no_file(self):
+        self.assertIsNone(
+            server.service_script_file(
+                "uvicorn", "uvicorn app.main:app --reload", "/p"))
+
+    def test_package_manager_points_to_package_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            open(os.path.join(td, "package.json"), "w", encoding="utf-8").close()
+            self.assertEqual(
+                server.service_script_file("npm", "npm run dev", td),
+                os.path.join(td, "package.json"))
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertIsNone(
+                server.service_script_file("npm", "npm run dev", empty))
+
+    def test_shell_script_vs_inline_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = os.path.join(td, "run.sh")
+            open(run, "w", encoding="utf-8").close()
+            self.assertEqual(
+                server.service_script_file("bash", "bash run.sh", td), run)
+            self.assertIsNone(
+                server.service_script_file("bash", "bash -c 'echo hi'", td))
+
+    def test_malformed_shlex_never_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(
+                server.service_script_file("node", "node '/tmp/foo bar.mjs", td))
+
+    def test_executable_fallback_excludes_interpreters(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = os.path.join(td, "some-server")
+            open(exe, "w", encoding="utf-8").close()
+            self.assertEqual(
+                server.service_script_file(exe, exe, td), exe)
+            # 解释器二进制本身绝不作为「作用文件」返回
+            self.assertIsNone(
+                server.service_script_file(
+                    "/usr/local/bin/node", "node x.js", td))
+
+    def test_empty_inputs_return_none(self):
+        self.assertIsNone(server.service_script_file("", "", ""))
+
+
 class AppHealthTests(unittest.TestCase):
     def test_python_script_with_spaces_is_checked_without_running_it(self):
         with tempfile.TemporaryDirectory() as td:
@@ -992,6 +1088,38 @@ class StateTests(unittest.TestCase):
                 mock.patch.object(server, "lsof_cwds", return_value={999: "/tmp/other"}):
             self.assertIsNone(server.legacy_managed_pid(app, {(999, 8080)}))
 
+    def test_service_exposes_script_field_from_argv(self):
+        proc = {4242: {"uid": server.SELF_UID, "comm": "/usr/local/bin/node",
+                       "args": "node daemon.mjs", "cpu": 0.1, "mem": 0.2,
+                       "etime": 12}}
+        common = [
+            mock.patch.object(server, "scan_listeners",
+                              return_value={(4242, 8787)}),
+            mock.patch.object(server, "ps_snapshot", return_value=proc),
+            mock.patch.object(server, "lsof_cwds",
+                              return_value={4242: "/tmp/dev"}),
+            mock.patch.object(server, "managed_process_index",
+                              return_value=({}, {}, {})),
+        ]
+        with common[0], common[1], common[2], common[3], \
+                mock.patch.object(server.os.path, "isfile", return_value=True):
+            row = server.build_services({"apps": []})[0][0]
+        self.assertEqual(row["script"], "/tmp/dev/daemon.mjs")
+
+        # 模块式服务（uvicorn app.main:app）没有可指向的文件 → script 为 None
+        proc_uv = {4243: {"uid": server.SELF_UID, "comm": "uvicorn",
+                          "args": "uvicorn app.main:app --reload",
+                          "cpu": 0.1, "mem": 0.2, "etime": 7}}
+        with mock.patch.object(server, "scan_listeners",
+                               return_value={(4243, 8000)}), \
+                mock.patch.object(server, "ps_snapshot", return_value=proc_uv), \
+                mock.patch.object(server, "lsof_cwds",
+                                  return_value={4243: "/tmp/proj"}), \
+                mock.patch.object(server, "managed_process_index",
+                                  return_value=({}, {}, {})):
+            row_uv = server.build_services({"apps": []})[0][0]
+        self.assertIsNone(row_uv["script"])
+
     def test_foreign_listener_is_conflict_not_running(self):
         app = {**server.Config.APP_DEFAULT, "id": "a", "name": "A",
                "command": "x", "port": 8080}
@@ -1264,5 +1392,318 @@ class ThemeTests(unittest.TestCase):
             self.assertIsInstance(snap["apps"], list)
 
 
+
+
+class PackageManagementTests(unittest.TestCase):
+    """包管理：命令构建、扫描解析、任务生命周期。"""
+
+    def setUp(self):
+        with server._PACKAGES_JOBS_LOCK:
+            server._PACKAGES_JOBS.clear()
+            server._PACKAGES_JOBS_ORDER.clear()
+        with server._PACKAGES_CACHE_LOCK:
+            server._PACKAGES_CACHE.clear()
+
+    # ---- 命令构建与校验 ----
+
+    def test_build_package_command_variants(self):
+        self.assertEqual(server.build_package_command("homebrew"),
+                         "brew upgrade")
+        self.assertEqual(server.build_package_command("homebrew", "wget"),
+                         "brew upgrade 'wget'")
+        self.assertEqual(server.build_package_command("homebrew", "google-chrome", cask=True),
+                         "brew upgrade --cask 'google-chrome'")
+        self.assertEqual(server.build_package_command("npm"),
+                         "npm update -g")
+        self.assertEqual(server.build_package_command("npm", "@anthropic-ai/sdk"),
+                         "npm update -g '@anthropic-ai/sdk'")
+        self.assertEqual(server.build_package_command("npm", "homebrew/cask/visual-studio-code"),
+                         "npm update -g 'homebrew/cask/visual-studio-code'")
+
+    def test_build_package_command_rejects_injection(self):
+        for bad in ("x; rm -rf ~", "../x", "x && y", "a/b/c/d", "x'y", "x$(y)",
+                    "", "x y", "-n"):
+            with self.assertRaises(ValueError, msg=bad):
+                server.build_package_command("npm", bad)
+            with self.assertRaises(ValueError, msg=bad):
+                server.build_package_command("homebrew", bad)
+
+    def test_build_package_command_rejects_unknown_manager(self):
+        with self.assertRaises(ValueError):
+            server.build_package_command("pip")
+
+    # ---- 扫描解析 ----
+
+    def _patch_scans(self, outdated_out, list_out, npm_out, npm_ls):
+        """依次 mock：homebrew outdated / --version / list 两类 / npm outdated / --version / ls。"""
+        def fake_run(args, env, timeout, max_bytes=1048576):
+            tool = args[0]
+            if tool.endswith("brew"):
+                if args[1] == "outdated":
+                    return 0, outdated_out, ""
+                if args[1] == "--version":
+                    return 0, "Homebrew 6.0.17\n", ""
+                if args[1] == "list":
+                    return 0, (list_out[0] if args[2] == "--formulae"
+                               else list_out[1]), ""
+            if tool.endswith("npm"):
+                if args[1] == "outdated":
+                    return 0, npm_out, ""
+                if args[1] == "--version":
+                    return 0, "12.0.2\n", ""
+                if args[1] == "ls":
+                    return 0, npm_ls, ""
+            return 0, "", ""
+        return mock.patch.object(server, "_run_capture", side_effect=fake_run)
+
+    def test_scan_homebrew_parses_outdated_and_list(self):
+        outdated = json.dumps({"formulae": [
+            {"name": "wget", "installed_versions": ["1.24.4"],
+             "current_version": "1.24.5", "pinned": True}],
+            "casks": []})
+        with self._patch_scans(outdated, ("wget 1.24.4\npython 3.12.4\n", ""), "{}", "{}"):
+            result = server.scan_homebrew(server._package_launch_env())
+        self.assertTrue(result["available"])
+        self.assertEqual(result["error"], None)
+        self.assertEqual(result["version"], "Homebrew 6.0.17")
+        by_name = {p["name"]: p for p in result["packages"]}
+        self.assertEqual(len(result["packages"]), 2)  # wget + python（mock 无 cask）
+        self.assertTrue(by_name["wget"]["outdated"])
+        self.assertTrue(by_name["wget"]["pinned"])
+        self.assertEqual(by_name["wget"]["latest"], "1.24.5")
+        self.assertEqual(by_name["wget"]["kind"], "formula")
+        self.assertFalse(by_name["python"]["outdated"])
+        self.assertEqual(by_name["python"]["current"], "3.12.4")
+
+    def test_scan_homebrew_missing_tool(self):
+        with mock.patch.object(server, "_tool_in_env_path", return_value=None):
+            result = server.scan_homebrew({})
+        self.assertFalse(result["available"])
+        self.assertTrue(result["error"])
+
+    def test_scan_homebrew_outdated_failure_keeps_inventory(self):
+        def fake_run(args, env, timeout, max_bytes=1048576):
+            if args[1] == "outdated":
+                return 1, "", "Error: another active Homebrew process"
+            if args[1] == "--version":
+                return 0, "Homebrew 6.0.17\n", ""
+            if args[1] == "list":
+                return 0, ("wget 1.24.4\n" if args[2] == "--formulae" else ""), ""
+            return 0, "", ""
+        with mock.patch.object(server, "_run_capture", side_effect=fake_run):
+            result = server.scan_homebrew(server._package_launch_env())
+        self.assertTrue(result["available"])
+        self.assertIn("another active", result["error"])
+        self.assertEqual(len(result["packages"]), 1)
+        self.assertFalse(result["packages"][0]["outdated"])
+
+    def test_scan_npm_parses_outdated_and_ls(self):
+        npm_out = json.dumps({"foo": {"current": "1.0.0", "latest": "2.0.0"}})
+        npm_ls = json.dumps({"dependencies": {
+            "foo": {"version": "1.0.0"},
+            "bar": {"version": "3.2.1"}}})
+        with self._patch_scans("{}", ("", ""), npm_out, npm_ls):
+            result = server.scan_npm(server._package_launch_env())
+        self.assertTrue(result["available"])
+        by_name = {p["name"]: p for p in result["packages"]}
+        self.assertEqual(len(result["packages"]), 2)
+        self.assertTrue(by_name["foo"]["outdated"])
+        self.assertEqual(by_name["foo"]["latest"], "2.0.0")
+        self.assertFalse(by_name["bar"]["outdated"])
+        self.assertEqual(by_name["bar"]["current"], "3.2.1")
+
+    # ---- 快照缓存与 brew 并发保护 ----
+
+    def test_snapshot_cache_hit_skips_rescan(self):
+        calls = {"n": 0}
+        def fake_scan(env):
+            calls["n"] += 1
+            return {"available": True, "version": "v", "packages": [], "error": None}
+        with mock.patch.object(server, "scan_homebrew", side_effect=fake_scan), \
+             mock.patch.object(server, "scan_npm", side_effect=fake_scan):
+            first = server.get_packages_snapshot(force=True)
+            second = server.get_packages_snapshot()
+        self.assertEqual(first["scannedAt"], second["scannedAt"])
+        self.assertEqual(calls["n"], 2)  # 首次各扫一次，缓存命中不再扫
+
+    def test_snapshot_pauses_homebrew_while_job_running(self):
+        fake_job = {"id": "pkg-1234abcd", "manager": "homebrew", "status": "running"}
+        with server._PACKAGES_JOBS_LOCK:
+            server._PACKAGES_JOBS[fake_job["id"]] = fake_job
+            server._PACKAGES_JOBS_ORDER.insert(0, fake_job["id"])
+        with server._PACKAGES_CACHE_LOCK:
+            server._PACKAGES_CACHE = {"at": time.time(),
+                                      "data": {"scannedAt": 111, "stale": False,
+                                               "homebrew": {"available": True, "packages": [], "error": None},
+                                               "npm": {"available": True, "packages": [], "error": None}}}
+        scanned = {"called": False}
+        def fake_brew(env):
+            scanned["called"] = True
+            return {"available": True, "packages": [], "error": None}
+        with mock.patch.object(server, "scan_homebrew", side_effect=fake_brew):
+            data = server.get_packages_snapshot(force=True)
+        self.assertTrue(data["stale"])
+        self.assertIn("Homebrew 任务运行中", data["staleReason"])
+        self.assertFalse(scanned["called"])   # brew 不被并发调用
+
+    # ---- 任务生命周期 ----
+
+    class _FakeProc:
+        def __init__(self, pid=4242, code=0):
+            self.pid = pid
+            self._code = code
+        def wait(self):
+            return self._code
+
+    class _NoThread:
+        """start() 为空操作：测试内手动驱动 _watch_package_job，避免竞态。"""
+        def __init__(self, *args, **kwargs):
+            pass
+        def start(self):
+            pass
+
+    def _start_job(self, manager="npm", name=None, cask=False):
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(server, "LOGS_DIR", td), \
+             mock.patch.object(server.threading, "Thread", self._NoThread), \
+             mock.patch.object(server.subprocess, "Popen",
+                               return_value=self._FakeProc()):
+            job, error = server.start_package_job(manager, "upgrade", name, cask)
+        self.assertIsNone(error, error)
+        return job
+
+    def test_package_job_lifecycle_success(self):
+        job = self._start_job("npm", "foo")
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["target"], "foo")
+        self.assertTrue(job["id"].startswith("pkg-"))
+        server._watch_package_job(job["id"])
+        with server._PACKAGES_JOBS_LOCK:
+            updated = server._PACKAGES_JOBS[job["id"]]
+        self.assertEqual(updated["status"], "succeeded")
+        self.assertEqual(updated["exitCode"], 0)
+        self.assertIsNotNone(updated["finishedAt"])
+        self.assertNotIn("proc", server.package_jobs_list()[0])
+
+    def test_package_job_failure_and_canceled(self):
+        for code, expected in ((1, "failed"), (130, "canceled")):
+            job = self._start_job("homebrew", "wget")
+            with server._PACKAGES_JOBS_LOCK:
+                server._PACKAGES_JOBS[job["id"]]["proc"] = self._FakeProc(code=code)
+            server._watch_package_job(job["id"])
+            with server._PACKAGES_JOBS_LOCK:
+                self.assertEqual(server._PACKAGES_JOBS[job["id"]]["status"], expected)
+
+    def test_stop_package_job(self):
+        job = self._start_job("npm")
+        with mock.patch.object(server, "stop_pid_tree", return_value=(True, None)):
+            ok, error = server.stop_package_job(job["id"])
+        self.assertTrue(ok)
+        self.assertIsNone(error)
+        with server._PACKAGES_JOBS_LOCK:
+            self.assertTrue(server._PACKAGES_JOBS[job["id"]]["stopRequested"])
+        # 模拟 watcher 收尾：任务结束后不可再停止
+        with server._PACKAGES_JOBS_LOCK:
+            server._PACKAGES_JOBS[job["id"]]["status"] = "stopped"
+        with mock.patch.object(server, "stop_pid_tree", return_value=(True, None)):
+            ok, error = server.stop_package_job(job["id"])
+        self.assertFalse(ok)
+        self.assertIn("已结束", error)
+
+    def test_stop_unknown_job(self):
+        ok, error = server.stop_package_job("pkg-00000000")
+        self.assertFalse(ok)
+        self.assertIn("不存在", error)
+
+    def test_package_job_rejects_bad_name(self):
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(server, "LOGS_DIR", td):
+            job, error = server.start_package_job("homebrew", "upgrade", "x; rm -rf ~")
+        self.assertIsNone(job)
+        self.assertIn("非法", error)
+
+    def test_prune_package_jobs_keeps_recent_and_running(self):
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(server, "LOGS_DIR", td), \
+             mock.patch.object(server.threading, "Thread", self._NoThread), \
+             mock.patch.object(server.subprocess, "Popen",
+                               return_value=self._FakeProc()):
+            running_id = None
+            for i in range(server.PACKAGES_MAX_JOBS + 3):
+                job, error = server.start_package_job("npm")
+                self.assertIsNone(error)
+                if i == 0:
+                    running_id = job["id"]
+                    with server._PACKAGES_JOBS_LOCK:
+                        server._PACKAGES_JOBS[running_id]["status"] = "running"
+                else:
+                    with server._PACKAGES_JOBS_LOCK:
+                        server._PACKAGES_JOBS[job["id"]]["status"] = "succeeded"
+        with server._PACKAGES_JOBS_LOCK:
+            self.assertLessEqual(len(server._PACKAGES_JOBS_ORDER),
+                                 server.PACKAGES_MAX_JOBS)
+            self.assertIn(running_id, server._PACKAGES_JOBS)
+
+    def test_update_index_only_homebrew(self):
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(server, "LOGS_DIR", td), \
+             mock.patch.object(server.threading, "Thread", self._NoThread), \
+             mock.patch.object(server.subprocess, "Popen",
+                               return_value=self._FakeProc()):
+            job, error = server.start_package_job("homebrew", "update-index")
+        self.assertIsNone(error)
+        self.assertEqual(job["action"], "update-index")
+        # 现在用 PACKAGE_ACTIONS 表，target 反映 action 含义
+        self.assertEqual(job["target"], "更新索引")
+        job, error = server.start_package_job("npm", "update-index")
+        self.assertIsNone(job)
+        # 现在 update-index 不会出现在 npm 动作表中 → "不支持的包管理动作"
+        self.assertIn("不支持的包管理动作", error)
+
+    def test_build_action_command_variants(self):
+        """新增的失败/清理/缓存等动作均返回预定义命令字符串。"""
+        cases = [
+            ("homebrew", "doctor", "brew doctor"),
+            ("homebrew", "cleanup", "brew cleanup"),
+            ("homebrew", "update-all", "brew update && brew upgrade"),
+            ("homebrew", "update-index", "brew update"),
+            ("npm", "doctor", "npm doctor"),
+            ("npm", "cache-clean", "npm cache clean --force"),
+            ("npm", "update-all", "npm update -g"),
+            ("npm", "upgrade", "npm update -g"),
+        ]
+        for manager, action, expected in cases:
+            self.assertEqual(server.build_action_command(manager, action), expected,
+                             msg=f"{manager}/{action}")
+        # 未知动作拒绝
+        for manager, action in (("homebrew", "bad"), ("npm", "bad-action")):
+            with self.assertRaises(ValueError, msg=f"{manager}/{action}"):
+                server.build_action_command(manager, action)
+        # 不支持的 manager
+        with self.assertRaises(ValueError):
+            server.build_action_command("pip", "doctor")
+
+    def test_package_actions_run_all_variants(self):
+        """通用 /api/packages/run 端点使用的入口：每个支持的 action 都能起任务。"""
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(server, "LOGS_DIR", td), \
+             mock.patch.object(server.threading, "Thread", self._NoThread), \
+             mock.patch.object(server.subprocess, "Popen",
+                               return_value=self._FakeProc()):
+            for manager, action in [
+                ("homebrew", "doctor"),
+                ("homebrew", "cleanup"),
+                ("homebrew", "update-all"),
+                ("npm", "doctor"),
+                ("npm", "cache-clean"),
+            ]:
+                job, error = server.start_package_job(manager, action)
+                self.assertIsNone(error, msg=f"{manager}/{action}: {error}")
+                self.assertEqual(job["manager"], manager)
+                self.assertEqual(job["action"], action)
+                self.assertIn(job["status"], ("running", "succeeded", "failed"))
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import server
@@ -703,6 +704,184 @@ class WatchAndFlagTests(unittest.TestCase):
             self.headers)
         self.assertEqual(status, 400)
         self.assertFalse(body["ok"])
+
+
+class ServiceManagementEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.h = HttpHarness()
+        self.headers = {"Content-Type": "application/json"}
+
+    def tearDown(self):
+        self.h.close()
+
+    # ---------- /api/services/reveal ----------
+
+    def test_service_reveal_derives_script_and_opens_in_finder(self):
+        proc = {4242: {"uid": server.SELF_UID, "comm": "/usr/local/bin/node",
+                       "args": "node daemon.mjs", "cpu": 0.1, "mem": 0.2,
+                       "etime": 12}}
+        with mock.patch.object(server, "ps_snapshot", return_value=proc), \
+                mock.patch.object(server, "lsof_cwds",
+                                  return_value={4242: "/tmp/dev"}), \
+                mock.patch.object(server.os.path, "isfile", return_value=True), \
+                mock.patch.object(server, "reveal_in_finder",
+                                  return_value=(True, None)) as reveal:
+            status, body, _ = self.h.request(
+                "POST", "/api/services/reveal",
+                json.dumps({"pid": 4242}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["path"], "/tmp/dev/daemon.mjs")
+        reveal.assert_called_once_with("/tmp/dev/daemon.mjs")
+
+    def test_service_reveal_falls_back_to_cwd_when_no_script(self):
+        proc = {4242: {"uid": server.SELF_UID, "comm": "uvicorn",
+                       "args": "uvicorn app.main:app", "cpu": 0.1, "mem": 0.2,
+                       "etime": 7}}
+        with mock.patch.object(server, "ps_snapshot", return_value=proc), \
+                mock.patch.object(server, "lsof_cwds",
+                                  return_value={4242: "/tmp/proj"}), \
+                mock.patch.object(server, "reveal_in_finder",
+                                  return_value=(True, None)) as reveal:
+            status, body, _ = self.h.request(
+                "POST", "/api/services/reveal",
+                json.dumps({"pid": 4242}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["path"], "/tmp/proj")
+        reveal.assert_called_once_with("/tmp/proj")
+
+    def test_service_reveal_validates_pid(self):
+        with mock.patch.object(server, "reveal_in_finder",
+                               return_value=(True, None)):
+            status, body, _ = self.h.request(
+                "POST", "/api/services/reveal", json.dumps({}), self.headers)
+            self.assertEqual(status, 400)
+            status, body, _ = self.h.request(
+                "POST", "/api/services/reveal",
+                json.dumps({"pid": True}), self.headers)
+            self.assertEqual(status, 400)
+            status, body, _ = self.h.request(
+                "POST", "/api/services/reveal",
+                json.dumps({"pid": server.SELF_PID}), self.headers)
+            self.assertEqual(status, 400)
+        with mock.patch.object(server, "ps_snapshot", return_value={}):
+            status, body, _ = self.h.request(
+                "POST", "/api/services/reveal",
+                json.dumps({"pid": 4242}), self.headers)
+        self.assertEqual(status, 404)
+
+    def test_reveal_in_finder_uses_open_r_for_files_and_apps(self):
+        with tempfile.TemporaryDirectory() as td:
+            filepath = os.path.join(td, "daemon.mjs")
+            open(filepath, "w", encoding="utf-8").close()
+            appdir = os.path.join(td, "MyApp.app")
+            os.makedirs(os.path.join(appdir, "Contents"))
+            captured = {}
+
+            def fake_run(argv, capture_output=False, text=False, timeout=None):
+                captured["argv"] = argv
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with mock.patch.object(server.subprocess, "run",
+                                   side_effect=fake_run):
+                ok, err = server.reveal_in_finder(filepath)
+            self.assertTrue(ok)
+            self.assertEqual(captured["argv"], ["open", "-R", filepath])
+
+            with mock.patch.object(server.subprocess, "run",
+                                   side_effect=fake_run):
+                ok, err = server.reveal_in_finder(appdir)
+            self.assertTrue(ok)
+            self.assertEqual(captured["argv"], ["open", "-R", appdir])
+
+            with mock.patch.object(server.subprocess, "run",
+                                   side_effect=fake_run):
+                ok, err = server.reveal_in_finder(td)
+            self.assertTrue(ok)
+            self.assertEqual(captured["argv"], ["open", td])
+
+    def test_reveal_in_finder_handles_missing_path_and_failures(self):
+        ok, err = server.reveal_in_finder("")
+        self.assertFalse(ok)
+        ok, err = server.reveal_in_finder("/nonexistent/definitely/not/here")
+        self.assertFalse(ok)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(
+                    server.subprocess, "run",
+                    return_value=SimpleNamespace(returncode=1, stderr="boom")):
+            ok, err = server.reveal_in_finder(td)
+        self.assertFalse(ok)
+        self.assertIn("boom", err)
+
+    # ---------- /api/services/delete ----------
+
+    def test_service_delete_stops_and_hides(self):
+        with mock.patch.object(server, "kill_process",
+                               return_value=(True, None)):
+            status, body, _ = self.h.request(
+                "POST", "/api/services/delete",
+                json.dumps({"pid": 4242, "key": "node:8787"}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["hidden"])
+        self.assertIn("node:8787", self.h.cfg.snapshot()["hidden"])
+
+    def test_service_delete_idempotent_when_process_already_gone(self):
+        with mock.patch.object(server, "kill_process",
+                               return_value=(False, "进程不存在")):
+            status, body, _ = self.h.request(
+                "POST", "/api/services/delete",
+                json.dumps({"pid": 4242, "key": "node:8787"}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("node:8787", self.h.cfg.snapshot()["hidden"])
+
+    def test_service_delete_refuses_other_kill_errors(self):
+        with mock.patch.object(server, "kill_process",
+                               return_value=(False, "只能结束当前用户的进程")):
+            status, body, _ = self.h.request(
+                "POST", "/api/services/delete",
+                json.dumps({"pid": 4242, "key": "node:8787"}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertNotIn("node:8787", self.h.cfg.snapshot().get("hidden", []))
+
+    def test_service_delete_without_key_only_kills(self):
+        with mock.patch.object(server, "kill_process",
+                               return_value=(True, None)):
+            status, body, _ = self.h.request(
+                "POST", "/api/services/delete",
+                json.dumps({"pid": 4242}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["hidden"])
+        self.assertEqual(self.h.cfg.snapshot()["hidden"], [])
+
+    def test_service_delete_rejects_invalid_pid_and_key(self):
+        status, body, _ = self.h.request(
+            "POST", "/api/services/delete", json.dumps({}), self.headers)
+        self.assertEqual(status, 400)
+        status, body, _ = self.h.request(
+            "POST", "/api/services/delete",
+            json.dumps({"pid": True}), self.headers)
+        self.assertEqual(status, 400)
+        status, body, _ = self.h.request(
+            "POST", "/api/services/delete",
+            json.dumps({"pid": 1, "key": ""}), self.headers)
+        self.assertEqual(status, 400)
+
+    def test_service_delete_duplicate_key_is_deduplicated(self):
+        with mock.patch.object(server, "kill_process",
+                               return_value=(True, None)):
+            self.h.request("POST", "/api/services/delete",
+                           json.dumps({"pid": 4242, "key": "node:8787"}),
+                           self.headers)
+            status, body, _ = self.h.request(
+                "POST", "/api/services/delete",
+                json.dumps({"pid": 4242, "key": "node:8787"}), self.headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(self.h.cfg.snapshot()["hidden"].count("node:8787"), 1)
 
 
 class StateMutationEndpointTests(unittest.TestCase):

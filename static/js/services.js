@@ -5,7 +5,7 @@
 import { $, el, setText, setChildren, setKpi, setKpiUnit, icon, iconBtn,
   post, act, toast, reconcile, state, truncateMiddle, shortHome,
   fmtUptime, fmtPct, fmtClock, localServiceUrl } from './core.js';
-import { confirmKill, openAppModal } from './overlays.js';
+import { confirmKill, confirmDelete, openAppModal } from './overlays.js';
 import { configuredPort, actualPorts } from './ports.js';
 
 const mineList = $('#mineList'), mineEmpty = $('#mineEmpty');
@@ -239,10 +239,20 @@ function createServiceRow(kind) {
   cmdRow.setAttribute('aria-label', '完整命令');
   const cmdCode = el('code');
   cmdRow.append(cmdCode);
+  /* 作用文件：展开命令面板第二行，展示该进程真正在跑的文件 */
+  const scriptRow = el('div', 'tr-script');
+  scriptRow.hidden = true;
+  const scriptLabel = el('span', 'tr-script-label');
+  scriptLabel.textContent = '作用文件';
+  const scriptPath = el('span', 'tr-script-path');
+  scriptPath.setAttribute('aria-label', '作用文件路径');
+  scriptRow.append(scriptLabel, scriptPath);
+  cmdRow.append(scriptRow);
 
   row.append(cDot, cTitle, cPid, cPortCell, cCwd, load.wrap, cUp, cStatus, cAct, cmdRow);
   row._r = { name, mark, subText, subIcon, pid: cPid, port: cPort, cwd: cCwd,
-    ldCpu: load.cpu, ldMem: load.mem, ldCpuFill: load.cpuFill, up: cUp, cmdCode };
+    ldCpu: load.cpu, ldMem: load.mem, ldCpuFill: load.cpuFill, up: cUp, cmdCode,
+    scriptRow, scriptPath };
 
   const key = () => row.dataset.key;
   cPort.addEventListener('click', () => {
@@ -256,6 +266,20 @@ function createServiceRow(kind) {
     const svc = findSvc(key());
     return svc ? setServiceFlag(svc.key, f, value) : null;
   };
+
+  /* 在 Finder 中定位作用文件 / 停止并从列表移除 */
+  const bReveal = iconBtn('folder-git-2', '在 Finder 中定位');
+  bReveal.addEventListener('click', async () => {
+    const s = findSvc(key());
+    if (s) await act(post('/api/services/reveal', { pid: s.pid }));
+  });
+  const bDelete = iconBtn('trash-2', '删除', 'danger');
+  bDelete.addEventListener('click', () => {
+    const s = findSvc(key());
+    if (s) confirmDelete(s);
+  });
+  row._r.reveal = bReveal;
+  row._r.delete = bDelete;
 
   if (kind === 'mine') {
     const bAdd = iconBtn('plus', '添加到启动台');
@@ -287,7 +311,7 @@ function createServiceRow(kind) {
       const s = findSvc(key());
       if (s) confirmKill(s);
     });
-    cAct.append(bAdd, bDemote, bCmd, row._r.pin, bHide, bKill);
+    cAct.append(bAdd, bDemote, bCmd, bReveal, row._r.pin, bHide, bKill, bDelete);
     Object.assign(row._r, {
       add: bAdd, demote: bDemote, command: bCmd, hide: bHide, kill: bKill,
     });
@@ -299,12 +323,12 @@ function createServiceRow(kind) {
       const s = findSvc(key());
       if (s) confirmKill(s);
     });
-    cAct.append(bPromote, bKill);
+    cAct.append(bPromote, bReveal, bKill, bDelete);
     Object.assign(row._r, { promote: bPromote, kill: bKill });
   } else { // hidden
     const bUnhide = iconBtn('eye', '取消隐藏');
     bUnhide.addEventListener('click', () => flag('hidden', false));
-    cAct.append(bUnhide);
+    cAct.append(bUnhide, bReveal, bDelete);
     row._r.unhide = bUnhide;
   }
   return row;
@@ -362,6 +386,13 @@ function updateServiceRow(row, svc) {
   }
   if (r.demote) r.demote.hidden = !svc.promoted;
   setText(r.cmdCode, svc.cmd || '');
+  if (r.scriptRow) {
+    r.scriptRow.hidden = !svc.script;
+    if (svc.script) {
+      setText(r.scriptPath, svc.script);
+      r.scriptPath.title = svc.script;
+    }
+  }
   if (r.add) {
     const linked = !!svc.appId;
     if (r._linkedApp !== linked) {
@@ -385,6 +416,13 @@ function updateServiceRow(row, svc) {
   label('结束进程', r.kill);
   label('移到我的服务', r.promote);
   label('取消隐藏', r.unhide);
+  label('在 Finder 中定位', r.reveal);
+  label('删除', r.delete);
+  if (r.reveal) {
+    const target = svc.script || svc.cwd || title;
+    r.reveal.title = '在 Finder 中定位：' + target;
+    r.reveal.setAttribute('aria-label', r.reveal.title);
+  }
 }
 
 function createDiscoveryRow() {
@@ -428,9 +466,19 @@ function createDiscoveryRow() {
     discoveryItems.delete(row.dataset.key);
     renderPortDiscovery();
   });
-  actions.append(add, ignore, dismiss);
+  const reveal = iconBtn('folder-git-2', '在 Finder 中定位');
+  reveal.addEventListener('click', async () => {
+    const svc = discoveryItems.get(row.dataset.key);
+    if (svc) await act(post('/api/services/reveal', { pid: svc.pid }));
+  });
+  const del = iconBtn('trash-2', '停止并删除', 'danger');
+  del.addEventListener('click', () => {
+    const svc = discoveryItems.get(row.dataset.key);
+    if (svc) confirmDelete(svc);
+  });
+  actions.append(add, ignore, dismiss, reveal, del);
   row.append(copy, actions);
-  row._r = { title, status, meta, detail, add, ignore, dismiss };
+  row._r = { title, status, meta, detail, add, ignore, dismiss, reveal, del };
   return row;
 }
 
@@ -451,6 +499,8 @@ function updateDiscoveryRow(row, svc) {
   r.add.setAttribute('aria-label', '将 ' + title + ' 加入启动台');
   r.ignore.setAttribute('aria-label', '忽略并隐藏 ' + title + ' 的端口 ' + svc.port);
   r.dismiss.setAttribute('aria-label', '暂时关闭 ' + title + ' 的新端口提醒');
+  if (r.reveal) r.reveal.setAttribute('aria-label', '在 Finder 中定位 ' + title + ' 的作用文件');
+  if (r.del) r.del.setAttribute('aria-label', '停止并删除 ' + title);
 }
 
 function renderPortDiscovery() {
@@ -480,14 +530,25 @@ function createWatchRow() {
   const cAct = el('span', 'c-act');
   cAct.setAttribute('role', 'cell');
   cAct.setAttribute('aria-label', '操作');
+  const bReveal = iconBtn('folder-git-2', '在 Finder 中定位');
+  bReveal.addEventListener('click', async () => {
+    const w = findWatch(row.dataset.key);
+    if (w) await act(post('/api/services/reveal', { pid: w.pid }));
+  });
   const bKill = iconBtn('power', '结束进程', 'danger');
   bKill.addEventListener('click', () => {
     const w = findWatch(row.dataset.key);
     if (w) confirmKill({ pid: w.pid, name: w.name, port: null });
   });
-  cAct.append(bKill);
+  const bDelete = iconBtn('trash-2', '删除进程', 'danger');
+  bDelete.addEventListener('click', () => {
+    const w = findWatch(row.dataset.key);
+    if (w) confirmDelete({ pid: w.pid, name: w.name, port: null });
+  });
+  cAct.append(bReveal, bKill, bDelete);
   row.append(cTitle, cPid, load.wrap, cUp, cAct);
-  row._r = { name, kw, pid: cPid, ldCpu: load.cpu, ldMem: load.mem, up: cUp, kill: bKill };
+  row._r = { name, kw, pid: cPid, ldCpu: load.cpu, ldMem: load.mem, up: cUp,
+    reveal: bReveal, kill: bKill, delete: bDelete };
   return row;
 }
 
@@ -503,6 +564,14 @@ function updateWatchRow(row, w) {
   const target = w.name || ('PID ' + w.pid);
   r.kill.title = '结束进程：' + target;
   r.kill.setAttribute('aria-label', '结束进程：' + target);
+  if (r.reveal) {
+    r.reveal.title = '在 Finder 中定位：' + target;
+    r.reveal.setAttribute('aria-label', '在 Finder 中定位：' + target);
+  }
+  if (r.delete) {
+    r.delete.title = '删除进程：' + target;
+    r.delete.setAttribute('aria-label', '删除进程：' + target);
+  }
 }
 
 function createChip(kw) {

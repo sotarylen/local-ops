@@ -370,17 +370,25 @@ def find_unbound_shared_calls(source: str, shared_callables: set[str]) -> list[s
 
 
 def check_javascript_bindings() -> str:
-    """捕获语法检查发现不了的公共函数漏导入（例如点击后才触发的 del）。"""
-    core_path = STATIC / "js" / "core.js"
-    require(core_path.is_file(), "static/js/core.js 不存在")
-    shared = javascript_exported_callables(
-        core_path.read_text(encoding="utf-8"))
-    require(bool(shared), "没有识别到 core.js 的公共函数")
+    """捕获语法检查发现不了的公共函数漏导入（例如点击后才触发的 del）。
+
+    聚合所有前端模块的公共可调用导出，再校验每个调用点都已绑定，避免
+    单独模块之间（如 core.js / overlays.js / packages.js）的跨文件 export
+    被漏检。
+    """
+    shared: set[str] = set()
+    module_files: list[Path] = []
+    for path in sorted(STATIC.rglob("*.js")):
+        relative = path.relative_to(ROOT)
+        if path.name == "icons.js" or path.relative_to(STATIC).parts[0] != "js":
+            continue
+        shared.update(javascript_exported_callables(
+            path.read_text(encoding="utf-8")))
+        module_files.append(path)
+    require(bool(shared) and module_files, "没有识别到前端模块的公共函数")
     failures: list[str] = []
     checked = 0
-    for path in sorted(STATIC.rglob("*.js")):
-        if path == core_path:
-            continue
+    for path in module_files:
         source = path.read_text(encoding="utf-8")
         missing = find_unbound_shared_calls(source, shared)
         if missing:
@@ -394,6 +402,7 @@ def check_javascript_bindings() -> str:
 def check_shell_and_plist() -> str:
     shell_files = (
         ROOT / "start.command",
+        ROOT / "tools" / "webp-batch.sh",
         ROOT / "总控台.app" / "Contents" / "MacOS" / "launcher",
     )
     for path in shell_files:
@@ -401,7 +410,7 @@ def check_shell_and_plist() -> str:
         require(os.access(path, os.X_OK), f"{path.relative_to(ROOT)} 没有可执行权限")
     plutil = shutil.which("plutil") or "/usr/bin/plutil"
     command_output([plutil, "-lint", str(INFO_PLIST)])
-    return "2 个启动脚本 + Info.plist"
+    return "3 个启动脚本 + Info.plist"
 
 
 def check_dev_requirements() -> str:
@@ -554,10 +563,12 @@ def check_javascript_tests() -> str:
     files = sorted(str(path) for path in (ROOT / "tests" / "js").glob("*.test.mjs"))
     require(bool(files), "tests/js/ 下没有 .test.mjs 测试文件")
     output = command_output([node, "--test", *files])
-    match = re.search(r"# (pass)\s+(\d+)", output)
-    require(match is not None, "无法确认 node --test 结果")
-    passed = int(match.group(2))
-    require("# fail" not in output or re.search(r"# fail\s+0$", output, re.M),
+    # 兼容新旧 node 输出：新版 `ℹ pass 7` / 旧版 TAP `# pass 7`
+    pass_match = re.search(r"(?:#|ℹ)\s*pass\s+(\d+)", output, re.M)
+    fail_match = re.search(r"(?:#|ℹ)\s*fail\s+(\d+)", output, re.M)
+    require(pass_match is not None, "无法确认 node --test 结果")
+    passed = int(pass_match.group(1))
+    require(fail_match is not None and int(fail_match.group(1)) == 0,
             "JavaScript 测试存在失败项")
     return f"{passed} 个测试"
 

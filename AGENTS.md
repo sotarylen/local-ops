@@ -10,6 +10,7 @@
 - `static/themes/` — **单一主题**：当前仅内置 `ops`（指挥台，`DEFAULT_UI_THEME` 常量指定并在清单中固定排首位）。`{id}.css` 整包样式 + `{id}.json` 清单（`id/name/author/desc/colors[]`）的注册机制保留：`GET /api/state` 返回 `themes` 与 `uiTheme`；`POST /api/ui/theme {theme}` 校验 id 后落盘。产品不提供主题选择界面（已随多主题一并移除），深浅色切换仍保留。
 - `static/fonts/GeistMono-Variable.woff2` — vendored 数据/代码字体；中文与正文使用 macOS 系统字体栈；`static/icons/*.svg` — Lucide 图标源文件（vendored）；`tools/gen_icons.py` — 由 svg 重新生成 `icons.js`（勿手改 icons.js）
 - `static/assets/` — 品牌素材：`console-app-icon.png` 为 App Icon 主图，`brand-mark.png` 为顶栏标识；`favicon-32.png` / `favicon.ico` / `apple-touch-icon.png` 与 `.app` 内 `AppIcon.icns` 由 `tools/gen_brand_assets.py` 生成
+- `tools/webp-batch.sh` — 随项目分发的批处理脚本：把 `--dir` 下的 jpg/jpeg/png/bmp/tif/tiff 批量转为 WebP，可设 `--out`/`--engine`（cwebp 或 magick）/`--quality`/`--max-width`/`--delete-source`/`--nice`（默认 19 = 最低优先级，`--nice 0` 不调整），逐文件输出进度行；不读 stdin（总控台任务没有 TTY），退出码 0/1/2/130 对齐批处理任务语义；可直接用「添加批处理任务 → 选择脚本」运行
 - `~/Library/Application Support/总控台/config.json` — 用户配置；`icons/` 为应用图标。目录/ 文件权限分别为 0700/0600
 - `~/Library/Logs/总控台/{appId}.log` — 应用启动日志；`console.log` 为 `.app` 启动日志
 - `data/` — 旧版项目内数据，仅在新目标不存在的首次启动中复制迁移；保留不删除
@@ -94,6 +95,14 @@
 - `POST /api/console/restart` → `{ok, pid, helperPid, port}`（先返回响应，再由独立 helper 等待旧进程退出并优先复用原端口；启动台应用不随总控台停止）
 - `POST /api/console/stop` → `{ok, pid, port}`（响应发出后关闭总控台 HTTP 服务；启动台中已经运行的独立进程组保持运行）
 - `POST /api/ui/theme` `{theme}` → `{ok, theme}` / `{ok:false, error}`（校验主题 id 存在后写入 `config.json` 的 `uiTheme`；主题清单由 `/api/state` 的 `themes` 字段返回）
+
+### 包管理（Homebrew / npm 全局包）
+- `GET /api/packages?refresh=1` → `{scannedAt, stale, staleReason, homebrew: {available, version, error, packages:[{manager, kind:"formula"|"cask", name, current, latest, outdated, pinned}]}, npm: {...kind:"global"...}}`。只读扫描（`brew outdated --json=v2` + `brew list --versions`、`npm outdated -g --json` + `npm ls -g --depth=0 --json`），内存缓存 90 秒；`refresh=1` 强制重扫。**Homebrew 不允许并发命令**：有 Homebrew 升级任务运行中时跳过 brew 扫描，返回旧数据并置 `stale`（npm 仍独立扫描）。
+- `POST /api/packages/upgrade` `{manager: "homebrew"|"npm", name?, cask?}` → `{ok, job}`。name 省略时升级全部；name 必须通过白名单正则（含 npm 作用域包与 tap 前缀），防命令注入。启动后立即返回，升级在后台进程组运行，缓存作废。
+- `POST /api/packages/update-index` `{manager: "homebrew"}` → `{ok, job}`（`brew update`，仅 Homebrew）。
+- `GET /api/packages/jobs` → `{ok, jobs:[{id:"pkg-xxxxxxxx", manager, action:"upgrade"|"update-index", target, cask, status:"running"|"succeeded"|"failed"|"canceled"|"stopped", pid, startedAt, finishedAt, exitCode, durationSec}]}`，新的在前，内存保留最近 20 个（含日志文件清理）。
+- `GET /api/packages/jobs/{id}/logs?tail=300` → `{text}`（日志文件 `~/Library/Logs/总控台/pkg-xxxxxxxx.log`，轮转规则同应用日志）。
+- `POST /api/packages/jobs/{id}/stop` → `{ok}`（SIGTERM 到任务进程组；退出码 130 记 `canceled`，按钮中止记 `stopped`）。
 
 ### 静态
 `GET /` → `static/index.html`；`/app.js`、`/js/*`、`/themes/*`、`/assets/*`、`/fonts/*` 等映射 `static/`；`/icons/xxx` → Application Support 的 `icons/xxx`。防路径穿越。

@@ -149,6 +149,8 @@ function createAppCard() {
   head.append(iconBox, meta);
 
   const cmd = el('div', 'app-cmd');
+  const argsLine = el('div', 'app-args');
+  argsLine.hidden = true;
 
   const actions = el('div', 'app-actions');
   const primary = el('button', 'btn app-primary');
@@ -167,9 +169,9 @@ function createAppCard() {
   sub.append(bOpen, bCopy, bLogs, bDiag, bRestart, bEdit, bDel);
   actions.append(primary, sub);
 
-  card.append(head, cmd, actions);
+  card.append(head, cmd, argsLine, actions);
   card._r = { iconBox, iconImg, iconGlyph, iconTxt, name, status, dot,
-    stText, stPort, stUp, taskHistory, cmd, primary, open: bOpen, copy: bCopy, logs: bLogs,
+    stText, stPort, stUp, taskHistory, cmd, argsLine, primary, open: bOpen, copy: bCopy, logs: bLogs,
     diag: bDiag, restart: bRestart, edit: bEdit, del: bDel };
 
   const id = () => card.dataset.key;
@@ -275,6 +277,11 @@ function updateAppCard(card, app) {
   r.name.title = app.name || '';
   setText(r.cmd, app.command || '');
   r.cmd.title = app.command || '';
+  /* 批处理任务的目标地址/参数摘要（仅 task 且配置了 args 时显示）。 */
+  const argsText = (app.kind === 'task' && app.args) ? String(app.args) : '';
+  setText(r.argsLine, argsText ? '参数 ' + argsText : '');
+  r.argsLine.hidden = !argsText;
+  r.argsLine.title = argsText ? '目标地址 / 参数：' + argsText : '';
   /* 状态副行：运行态、端口冲突，以及服务/任务上次退出结果。 */
   const kind = app.kind || 'service';
   const isTask = kind === 'task';
