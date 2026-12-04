@@ -10,7 +10,7 @@
 - `static/themes/` — **单一主题**：当前仅内置 `ops`（指挥台，`DEFAULT_UI_THEME` 常量指定并在清单中固定排首位）。`{id}.css` 整包样式 + `{id}.json` 清单（`id/name/author/desc/colors[]`）的注册机制保留：`GET /api/state` 返回 `themes` 与 `uiTheme`；`POST /api/ui/theme {theme}` 校验 id 后落盘。产品不提供主题选择界面（已随多主题一并移除），深浅色切换仍保留。
 - `static/fonts/GeistMono-Variable.woff2` — vendored 数据/代码字体；中文与正文使用 macOS 系统字体栈；`static/icons/*.svg` — Lucide 图标源文件（vendored）；`tools/gen_icons.py` — 由 svg 重新生成 `icons.js`（勿手改 icons.js）
 - `static/assets/` — 品牌素材：`console-app-icon.png` 为 App Icon 主图，`brand-mark.png` 为顶栏标识；`favicon-32.png` / `favicon.ico` / `apple-touch-icon.png` 与 `.app` 内 `AppIcon.icns` 由 `tools/gen_brand_assets.py` 生成
-- `tools/webp-batch.sh` — 随项目分发的批处理脚本：把 `--dir` 下的 jpg/jpeg/png/bmp/tif/tiff 批量转为 WebP，可设 `--out`/`--engine`（cwebp 或 magick）/`--quality`/`--max-width`/`--delete-source`/`--nice`（默认 19 = 最低优先级，`--nice 0` 不调整），逐文件输出进度行；不读 stdin（总控台任务没有 TTY），退出码 0/1/2/130 对齐批处理任务语义；可直接用「添加批处理任务 → 选择脚本」运行
+- `tools/webp-batch.sh` — 随项目分发的批处理脚本：把 `--dir` 下的 jpg/jpeg/png/bmp/tif/tiff 批量转为 WebP，可设 `--out`/`--engine`（auto|cwebp|vips|magick，默认 auto：需要缩放走 vips、纯转码走 cwebp，失败按 cwebp→vips→magick 回退）/`--quality`（默认 82）/`--max-width`/`--effort`（0-6）/`--lossless`/`--metadata`（none|all）/`--verify`（auto 下每批抽样对比 vips 与 cwebp，解码失败或体积异常回退）/`--delete-source`/`--nice`（默认 19 = 最低优先级，`--nice 0` 不调整），逐文件输出进度行、以临时文件原子写入；`--dry-run` 预览计划引擎且不落盘；同名不同扩展名映射到同一输出时拒绝执行，目录遍历错误以退出码 1 报告；不读 stdin（总控台任务没有 TTY），退出码 0/1/2/130 对齐批处理任务语义；可直接用「添加批处理任务 → 选择脚本」运行
 - `~/Library/Application Support/总控台/config.json` — 用户配置；`icons/` 为应用图标。目录/ 文件权限分别为 0700/0600
 - `~/Library/Logs/总控台/{appId}.log` — 应用启动日志；`console.log` 为 `.app` 启动日志
 - `data/` — 旧版项目内数据，仅在新目标不存在的首次启动中复制迁移；保留不删除

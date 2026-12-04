@@ -48,12 +48,15 @@
 - **日志中心（⌘J）/ 设置中心 / 命令面板（⌘K）**：从导航轨或快捷键进入；命令面板支持全局搜索与全键盘操作。
 - 红色按钮会结束进程或删除应用，需要二次确认。顶栏「重启 / 停止」控制的是总控台自身，**不会**停止启动台里已经运行的应用——它们是独立进程组，会继续运行。
 - 选择批处理脚本时，总控台只保存脚本的绝对路径和生成的执行命令，不复制或托管脚本内容；脚本移动、改名或删除后任务会失效。
-- 仓库自带批处理脚本 `tools/webp-batch.sh`：批量把图片转成 WebP（目标目录、输出目录、转换引擎、质量、最大宽度、是否删除源文件都可设置），默认以最低调度优先级 nice 19 运行、不与前台应用抢 CPU（`--nice 0` 可关闭），逐文件进度直接显示在任务日志里。加为「批处理任务」时，把待处理目录设为卡片的工作区文件夹，再在命令后追加参数即可。
+- 仓库自带批处理脚本 `tools/webp-batch.sh`：批量把图片转成 WebP（目标目录、输出目录、转换引擎、质量、最大宽度、是否删除源文件都可设置）。`--engine auto`（默认）按图片分流：需要缩放的图走 vips（大倍率缩小时更快、更省内存），纯转码走 cwebp（更快、输出更小）；主引擎失败会自动换引擎，auto 模式下每批抽样对比 vips 与 cwebp 的输出，解码失败或体积异常时回退 cwebp。另可设 `--effort`、`--lossless`、`--metadata`、`--verify`；`--dry-run` 只预览（含每个文件的计划引擎）且不创建输出目录；同名不同扩展名（如 `a.jpg` 与 `a.png`）会映射到同一个输出，脚本直接拒绝而不是静默覆盖；目录遍历出错时以退出码 1 报告，避免部分文件被跳过却显示成功。默认以最低调度优先级 nice 19 运行、不与前台应用抢 CPU（`--nice 0` 可关闭），逐文件进度直接显示在任务日志里。加为「批处理任务」时，把待处理目录设为卡片的工作区文件夹，再在命令后追加参数即可。
 
   ```bash
-  bash tools/webp-batch.sh --dir ~/Pictures/Processing --engine cwebp --quality 80
+  bash tools/webp-batch.sh --dir ~/Pictures/Processing --quality 80
+  bash tools/webp-batch.sh --dir ~/Pictures/Processing --engine vips --max-width 1600
   bash tools/webp-batch.sh --dir ~/Pictures/Processing --quality 80 --delete-source
   ```
+
+  引擎来自 Homebrew：`brew install webp`（cwebp）、`brew install vips`、`brew install imagemagick`（magick，兜底 BMP/特殊色彩空间）。macOS 自带的 sips 不能写 WebP。
 
 任务退出码约定：自然退出 `0` = 成功，其他非零 = 失败；脚本内用户主动取消请退出 `130`（显示「已取消」）；总控台按钮主动中止显示为「已中止」。此约定只用于 `task`，长期服务仍按普通退出处理。
 

@@ -12,7 +12,14 @@
 
 - 项目启动识别增加 Poetry 支持；检测到 `poetry.lock` 时，Python Web 项目候选命令使用 `poetry run`。
 - 新增**包管理**视图：监控本机 Homebrew（formula/cask）与 npm 全局包，可更新项高亮并一键升级，升级作为批处理任务后台运行（实时日志、可中止）；支持「重新扫描」「更新 Homebrew 索引」与全部升级。`GET /api/packages`（90 秒缓存）、`POST /api/packages/upgrade`、`POST /api/packages/update-index`、`GET/POST /api/packages/jobs[...]`；Homebrew 任务运行期间自动暂停包扫描，避免 brew 并发锁冲突。
-- 新增随项目分发的批处理脚本 `tools/webp-batch.sh`：把目录内的 jpg/jpeg/png/bmp/tif/tiff 批量转换为 WebP，可设置待处理目录（`--dir`）、输出目录（`--out`）、转换引擎（`--engine cwebp|magick|auto`）、质量（`--quality`）、最大宽度（`--max-width`，只缩小不放大）与「转换成功后删除源文件」（`--delete-source`），并默认以最低调度优先级 nice 19 运行（`--nice`，可设 0-20；`--nice 0` 表示不调整），逐文件输出进度、结束输出成功/失败统计；非交互设计（总控台任务不分配 TTY），单个文件失败不中断整批，退出码 0/1/2/130 对齐批处理任务约定。
+- 新增随项目分发的批处理脚本 `tools/webp-batch.sh`：把目录内的 jpg/jpeg/png/bmp/tif/tiff 批量转换为 WebP，可设置待处理目录（`--dir`）、输出目录（`--out`）、转换引擎（`--engine auto|cwebp|vips|magick`，默认 auto）、质量（`--quality`，默认 82）、最大宽度（`--max-width`，只缩小不放大）、编码投入（`--effort 0-6`）、无损（`--lossless`）、元数据（`--metadata none|all`）、抽样验证数量（`--verify`）与「转换成功后删除源文件」（`--delete-source`），并默认以最低调度优先级 nice 19 运行（`--nice`，可设 0-20；`--nice 0` 表示不调整），逐文件输出进度、结束输出成功/失败与引擎使用统计；非交互设计（总控台任务不分配 TTY），单个文件失败不中断整批，退出码 0/1/2/130 对齐批处理任务约定。
+  - auto 路由：需要缩放的图用 vips（大批量缩小更快、内存更低），纯转码用 cwebp（更快、输出更小）；主引擎失败按 cwebp→vips→magick 回退，覆盖 cwebp 不支持 CMYK、vips 无 BMP 加载器等差异。
+  - 每个文件先写临时文件再原子重命名（`.part.<pid>.webp`，保留 .webp 后缀供 vips 识别格式），中途取消清理临时文件并用退出码 130 收尾。
+  - auto 模式下默认对 3 个 vips 输出用同参数 cwebp 做基准：解码失败或体积超过基准 150%（`WEBP_BATCH_VIPS_MAX_RATIO_PCT` 可调）时替换为 cwebp 结果，并在日志中标注回退。
+  - 抽样只在计划走 vips 的文件里等距选取，混合批次不会出现「抽样点全部落在 cwebp 文件上、vips 输出完全没被验证」；回退后引擎统计按实际产物（cwebp）计数。
+  - `--dry-run` 会先读图片宽度并标出每个文件的计划引擎，同时不创建输出目录（原先会 `mkdir -p --out`）。
+  - 目录遍历错误（如子目录不可读）不再静默丢弃：结束时报告错误条数并以退出码 1 收尾，避免「部分文件被跳过却报成功」。
+  - 多个源文件映射到同一输出（`a.jpg` 与 `a.png` → `a.webp`）时直接拒绝，防止静默覆盖、以及 `--delete-source` 时两份源图被删只剩一份产物。
 - 顶栏新增 GitHub 仓库图标按钮，点击在新标签页打开项目源码仓库。
 - 增加用户/开发文档、备份恢复和升级卸载指南。
 - 布局升级为指挥台结构：左侧图标导航轨、启动台与服务监控双视图 KPI 概览卡（含 CPU/内存火花线）、右侧实时动态/实时告警与端口/资源 TOP 5 信息栏、小贴士、页头快捷操作，以及服务/任务分区筛选芯片；服务表格增加 PID、状态列与 CPU 迷你负载条。结构样式集中于 `base.css`。
