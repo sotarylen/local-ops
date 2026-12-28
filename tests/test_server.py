@@ -974,19 +974,47 @@ class ProcessIdentityTests(unittest.TestCase):
 class LaunchEnvironmentTests(unittest.TestCase):
     def test_headless_launch_path_includes_common_user_node_locations(self):
         with mock.patch.object(server.os.path, "expanduser", return_value="/Users/example"), \
-                mock.patch.object(server.glob, "glob", side_effect=[
-                    ["/Users/example/.nvm/versions/node/v22/bin"],
-                    ["/Users/example/.fnm/node-versions/v20/installation/bin"],
-                ]):
+                mock.patch.object(server.glob, "glob", side_effect=lambda pattern: (
+                    ["/Users/example/.nvm/versions/node/v22/bin"]
+                    if ".nvm/" in pattern else
+                    ["/Users/example/.fnm/node-versions/v20/installation/bin"]
+                    if ".fnm/" in pattern else [])), \
+                mock.patch.object(server.os.path, "isdir", return_value=False):
             env = server.build_launch_env("secret", {"PATH": "/usr/bin:/bin"})
 
         paths = env["PATH"].split(os.pathsep)
         self.assertIn("/Users/example/.local/bin", paths)
         self.assertIn("/usr/local/bin", paths)
         self.assertIn("/opt/homebrew/bin", paths)
+        self.assertIn("/opt/homebrew/opt/node/libexec/bin", paths)
         self.assertIn("/Users/example/.nvm/versions/node/v22/bin", paths)
         self.assertEqual(len(paths), len(set(paths)))
         self.assertEqual(env[server.RUN_TOKEN_ENV], "secret")
+
+    def test_headless_launch_path_finds_npm_in_homebrew_node_libexec(self):
+        with mock.patch.object(server.os.path, "expanduser", return_value="/Users/example"), \
+                mock.patch.object(server.glob, "glob", side_effect=lambda pattern: (
+                    ["/opt/homebrew/Cellar/node/26.15.1_2/libexec/bin"]
+                    if "/Cellar/node/" in pattern else [])), \
+                mock.patch.object(server.os.path, "isdir", return_value=True):
+            env = server.build_launch_env("secret", {"PATH": "/usr/bin:/bin"})
+        paths = env["PATH"].split(os.pathsep)
+        self.assertIn("/opt/homebrew/Cellar/node/26.15.1_2/libexec/bin", paths)
+        self.assertIn("/opt/homebrew/opt/node/libexec/bin", paths)
+        self.assertEqual(len(paths), len(set(paths)))
+
+    def test_headless_launch_path_includes_container_runtime_locations(self):
+        with mock.patch.object(server.os.path, "expanduser", return_value="/Users/example"), \
+                mock.patch.object(server.glob, "glob", return_value=[]), \
+                mock.patch.object(server.os.path, "isdir", return_value=False):
+            env = server.build_launch_env("secret", {"PATH": "/usr/bin:/bin"})
+        paths = env["PATH"].split(os.pathsep)
+        self.assertIn("/Users/example/.orbstack/bin", paths)
+        self.assertIn("/Users/example/.docker/bin", paths)
+        self.assertIn("/Users/example/.rd/bin", paths)
+        self.assertIn("/Applications/Docker.app/Contents/Resources/bin", paths)
+        self.assertIn("/Users/example/Applications/Docker.app/Contents/Resources/bin", paths)
+        self.assertEqual(len(paths), len(set(paths)))
 
     def test_immediate_failure_message_uses_last_log_line(self):
         with tempfile.TemporaryDirectory() as td, \

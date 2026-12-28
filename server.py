@@ -679,6 +679,42 @@ def listener_open_host(listeners, port, pids=None):
     return "localhost" if ipv6_loopback_only else "127.0.0.1"
 
 
+def find_port_conflict(cfg, port, exclude_app_id=None, exclude_pids=None):
+    """检查端口冲突：其他卡片声明同端口，或当前有非本卡片进程监听。
+
+    返回 ``{port, apps, pid, message}``；无冲突返回 ``None``。
+    保存卡片前由后端调用，前端据此提示用户确认是否仍要共用端口。
+    """
+    if not port:
+        return None
+    apps = []
+    for app in cfg.get("apps") or []:
+        if app.get("id") == exclude_app_id:
+            continue
+        if app.get("port") == port:
+            apps.append({"id": app.get("id"), "name": app.get("name")})
+    excluded = set(exclude_pids or ())
+    occupied_pid = None
+    for pid, listening_port in scan_listeners():
+        if listening_port == port and pid not in excluded:
+            occupied_pid = pid
+            break
+    if not apps and occupied_pid is None:
+        return None
+    reasons = []
+    if apps:
+        reasons.append("已被卡片「%s」使用" % "、".join(
+            str(a.get("name") or a.get("id")) for a in apps))
+    if occupied_pid is not None:
+        reasons.append("当前被进程 PID %d 占用" % occupied_pid)
+    return {
+        "port": port,
+        "apps": apps,
+        "pid": occupied_pid,
+        "message": "端口 %d %s" % (port, "，".join(reasons)),
+    }
+
+
 def ps_snapshot(pids=None, with_uid=True):
     """批量进程信息 → {pid: {"uid","comm","args","cpu","mem","etime"}}。
 
@@ -1524,7 +1560,16 @@ def build_launch_env(token, environ=None):
         os.path.join(home, ".bun", "bin"),
         os.path.join(home, "Library", "pnpm"),
         os.path.join(home, ".asdf", "shims"),
+        # 容器运行时（OrbStack / Docker Desktop / Rancher Desktop）的 docker CLI
+        # 不在 Homebrew 目录里；Finder 启动时 PATH 没有这些目录，补入后卡片健康检查
+        # 与启动都能找到 docker / docker compose。
+        os.path.join(home, ".orbstack", "bin"),
+        os.path.join(home, ".docker", "bin"),
+        os.path.join(home, ".rd", "bin"),
+        "/Applications/Docker.app/Contents/Resources/bin",
+        os.path.join(home, "Applications", "Docker.app", "Contents", "Resources", "bin"),
         "/opt/homebrew/bin", "/opt/homebrew/sbin",
+        "/opt/homebrew/opt/node/libexec/bin",
         "/usr/local/bin", "/usr/local/sbin",
     ]
     preferred.extend(sorted(
@@ -1533,6 +1578,16 @@ def build_launch_env(token, environ=None):
     preferred.extend(sorted(
         glob.glob(os.path.join(home, ".fnm", "node-versions", "*", "installation", "bin")),
         reverse=True))
+    # Homebrew 的 node 公式把 npm/npx 放在 libexec/bin，/opt/homebrew/bin 下只是
+    # 指向 libexec/lib/node_modules/npm 的软链；全局 npm 包被清理后该软链会断，
+    # 但 libexec/bin 内的 npm 仍可用。补入这些目录可避免卡片误报「找不到 npm」。
+    for prefix in ("/opt/homebrew", "/usr/local"):
+        libexec = os.path.join(prefix, "Cellar", "node")
+        if os.path.isdir(libexec):
+            preferred.extend(sorted(
+                glob.glob(os.path.join(libexec, "*", "libexec", "bin")),
+                reverse=True))
+        preferred.append(os.path.join(prefix, "opt", "node", "libexec", "bin"))
     preferred.extend((env.get("PATH") or "").split(os.pathsep))
     preferred.extend(("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
     seen = set()
@@ -4136,6 +4191,20 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             self.send_err(400, err)
             return
+        allow_port_conflict = data.get("allowPortConflict", False)
+        if not isinstance(allow_port_conflict, bool):
+            self.send_err(400, "allowPortConflict 必须是布尔值")
+            return
+        if fields.get("port") and attach_pid is None and not allow_port_conflict:
+            conflict = find_port_conflict(
+                self.server.cfg.snapshot(), fields["port"])
+            if conflict:
+                self.send_json({
+                    "ok": False,
+                    "error": conflict["message"] + "；确认共用请再次保存",
+                    "portConflict": conflict,
+                }, 409)
+                return
 
         snapshot = self.server.cfg.snapshot()
         new_id = secrets.token_hex(4)
@@ -4473,6 +4542,24 @@ class Handler(BaseHTTPRequestHandler):
             if not fields:
                 self.send_err(400, "没有可更新的字段")
                 return
+            allow_port_conflict = data.get("allowPortConflict", False)
+            if not isinstance(allow_port_conflict, bool):
+                self.send_err(400, "allowPortConflict 必须是布尔值")
+                return
+            new_port = fields.get("port")
+            if (new_port and new_port != app.get("port")
+                    and not allow_port_conflict):
+                conflict = find_port_conflict(
+                    self.server.cfg.snapshot(), new_port,
+                    exclude_app_id=app.get("id"),
+                    exclude_pids=managed_pids(app))
+                if conflict:
+                    self.send_json({
+                        "ok": False,
+                        "error": conflict["message"] + "；确认共用请再次保存",
+                        "portConflict": conflict,
+                    }, 409)
+                    return
             lifecycle_fields = {"command", "cwd", "port", "kind"}
             lifecycle_changed = any(
                 key in fields and fields[key] != app.get(key)
@@ -4724,10 +4811,49 @@ def launcher_main():
         raise
 
 
+def console_python_executable():
+    """返回可用于重启总控台的 Python 解释器。
+
+    sys.executable 可能指向已卸载的 Homebrew 版本（例如 python@3.14）；
+    此时回退到当前可用的 3.12+ 解释器，避免重启 helper 因解释器缺失而失败。
+    """
+    exe = sys.executable
+    if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+        return exe
+    candidates = []
+    for name in ("python3.15", "python3.14", "python3.13", "python3.12", "python3"):
+        path = shutil.which(name)
+        if path:
+            candidates.append(path)
+    candidates += [
+        "/opt/homebrew/opt/python@3.15/bin/python3.15",
+        "/opt/homebrew/opt/python@3.14/bin/python3.14",
+        "/opt/homebrew/opt/python@3.13/bin/python3.13",
+        "/opt/homebrew/opt/python@3.12/bin/python3.12",
+        "/usr/local/opt/python@3.15/bin/python3.15",
+        "/usr/local/opt/python@3.14/bin/python3.14",
+        "/usr/local/opt/python@3.13/bin/python3.13",
+        "/usr/local/opt/python@3.12/bin/python3.12",
+    ]
+    for cand in candidates:
+        if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+            continue
+        try:
+            probe = subprocess.run(
+                [cand, "-c",
+                 "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0:
+            return cand
+    return sys.executable
+
+
 def schedule_console_restart(server, preferred_port):
     """启动独立 helper，响应发出后关闭当前 HTTP 服务。"""
     helper = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "--restart-helper",
+        [console_python_executable(), os.path.abspath(__file__), "--restart-helper",
          str(SELF_PID), str(int(preferred_port))],
         cwd=BASE_DIR, start_new_session=True, close_fds=True)
 
@@ -4753,9 +4879,10 @@ def restart_helper(old_pid, preferred_port):
         time.sleep(0.1)
     if pid_alive(old_pid):
         return 1
-    args = [sys.executable, os.path.abspath(__file__),
+    python_bin = console_python_executable()
+    args = [python_bin, os.path.abspath(__file__),
             "--preferred-port", str(int(preferred_port)), "--no-browser"]
-    os.execv(sys.executable, args)
+    os.execv(python_bin, args)
     return 0
 
 

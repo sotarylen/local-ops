@@ -7,10 +7,12 @@ cd "$(dirname "$0")"
 find_python() {
   local cand
   for cand in \
+    "$(command -v python3.15 2>/dev/null)" \
     "$(command -v python3.14 2>/dev/null)" \
     "$(command -v python3.13 2>/dev/null)" \
     "$(command -v python3.12 2>/dev/null)" \
     "$(command -v python3 2>/dev/null)" \
+    /opt/homebrew/opt/python@3.15/bin/python3.15 \
     /opt/homebrew/opt/python@3.14/bin/python3.14 \
     /opt/homebrew/opt/python@3.13/bin/python3.13 \
     /opt/homebrew/opt/python@3.12/bin/python3.12; do
@@ -25,7 +27,7 @@ find_python() {
 
 PYTHON_BIN="$(find_python)"
 if [ -z "$PYTHON_BIN" ]; then
-  echo "错误：未找到 Python 3.12 或更高版本。请先安装，例如：brew install python@3.14" >&2
+  echo "错误：未找到 Python 3.12 或更高版本。请先安装，例如：brew install python@3.15" >&2
   exit 127
 fi
 exec "$PYTHON_BIN" server.py --launcher

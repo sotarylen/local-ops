@@ -128,6 +128,7 @@ let selectedGlyph = null;    // 选中的 Lucide 图标名
 let removeStoredIcon = false; // 仅在保存成功后删除，取消编辑不触碰后端
 let pendingAttach = null;     // 从服务监控添加时待认领的来源进程信息
 let detectingProject = false; // 认领流程必须等项目命令识别完成后再允许保存
+let allowPortConflictOnce = false; // 用户已确认端口冲突，下一次保存放行
 
 export function buildGlyphGrid() {
   GLYPHS.forEach(g => {
@@ -287,6 +288,7 @@ kindRow.querySelectorAll('.kind-btn').forEach(b =>
 
 export function openAppModal(app, presetKind, focusAction = '') {
   editingAppId = app ? app.id : null;
+  allowPortConflictOnce = false;
   pendingAttach = !editingAppId && app && Number.isInteger(app.attachPid)
     && app.attachPid > 0 && Number.isInteger(Number(app.port))
     ? {
@@ -334,6 +336,7 @@ export function closeAppModal() {
   selectedGlyph = null;
   removeStoredIcon = false;
   pendingAttach = null;
+  allowPortConflictOnce = false;
 }
 
 function applyDetectedCandidate(candidate, option) {
@@ -519,6 +522,7 @@ async function saveApp() {
   const attachRequest = wasCreating && pendingAttach && modalKind === 'service'
     && port === pendingAttach.port ? { ...pendingAttach } : null;
   if (attachRequest) body.attachPid = attachRequest.pid;
+  if (allowPortConflictOnce) body.allowPortConflict = true;
   appSaving = true;
   refreshEditSaveMode();
   try {
@@ -526,12 +530,27 @@ async function saveApp() {
       ? await act(put('/api/apps/' + editingAppId, body))
       : await act(post('/api/apps', body));
     if (!app || app.ok === false) {
+      if (app && app.portConflict && !allowPortConflictOnce) {
+        openConfirm({
+          title: '端口冲突',
+          bodyHtml: escapeHtml(app.portConflict.message || app.error || '端口已被占用') +
+            '<div class="confirm-detail">仍要保存该卡片吗？启动前请先释放端口或改用其他端口。</div>',
+          okText: '仍然保存',
+          tone: 'primary',
+          onOk: () => {
+            allowPortConflictOnce = true;
+            saveApp();
+          },
+        });
+      }
+      allowPortConflictOnce = false;
       if (app && app.requiresStop && editingAppOriginal) {
         editingAppOriginal.running = true;
         refreshEditSaveMode();
       }
       return;
     }
+    allowPortConflictOnce = false;
     const id = app.id || editingAppId;
     const attachSucceeded = !!(attachRequest && app.attached);
     if (attachSucceeded && app.cwd) {

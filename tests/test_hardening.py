@@ -265,11 +265,18 @@ class AppConfigurationTests(unittest.TestCase):
         status_a, app_a, _ = self.h.request(
             "POST", "/api/apps",
             json.dumps({**base, "name": "项目 A"}), headers)
-        status_b, app_b, _ = self.h.request(
+        status_b, body_b, _ = self.h.request(
             "POST", "/api/apps",
             json.dumps({**base, "name": "项目 B"}), headers)
 
         self.assertEqual(status_a, 200)
+        # 新卡片保存前检查端口冲突：同端口默认拒绝，确认共用后放行。
+        self.assertEqual(status_b, 409)
+        self.assertEqual(body_b["portConflict"]["port"], 3000)
+        status_b, app_b, _ = self.h.request(
+            "POST", "/api/apps",
+            json.dumps({**base, "name": "项目 B",
+                        "allowPortConflict": True}), headers)
         self.assertEqual(status_b, 200)
         self.assertNotEqual(app_a["id"], app_b["id"])
         self.assertEqual(
